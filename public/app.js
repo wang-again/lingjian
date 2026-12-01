@@ -12,6 +12,7 @@ import { captureFragment, fragmentIsCurrent, fragmentResultHtml } from './fragme
 import { createRecoveryStore, sameDraftContent } from './recovery.js';
 import { initBackupUI } from './backup-ui.js';
 import { createActivityTimeline, responseEvents } from './task-activity.js';
+import { codeExtensions, isCodeSource } from './code-sources.js';
 
 const $ = id => document.getElementById(id);
 const icon = name => `<svg aria-hidden="true"><use href="/icon.svg#${name}"/></svg>`;
@@ -223,6 +224,7 @@ function saveCurrent(snapshot = null, aiEdit = null) {
     try {
       const result = await putDocument(doc, owner, body);
       doc.revision = result.document.revision; doc.history = result.document.history; doc.updatedAt = result.document.updatedAt; doc.aiEdit = result.document.aiEdit;
+      doc.codeEvidence = result.document.codeEvidence;
       if (edit && doc._pendingAiEdit?.id === edit.id && doc._pendingAiEdit.status === edit.status) delete doc._pendingAiEdit;
       if (!doc._dirty) recovery.acknowledge(owner, doc);
       else rememberDraft(doc, owner);
@@ -484,7 +486,7 @@ function deleteProvider(id) {
 function renderSources() {
   const sources = state.doc?.sources || [];
   $('source-count').textContent = sources.length;
-  $('sources-list').innerHTML = sources.map(source => uiHtml`<div class="source-item"><label><input type="checkbox" data-source-toggle="${e(source.id)}" ${source.enabled !== false ? 'checked' : ''}>${icon('doc')}<span><strong>${e(source.name)}</strong><small>${source.text.length.toLocaleString()} 字符 · ${source.enabled !== false ? t('随任务发送') : t('已停用')}</small></span></label><button class="icon-button" data-remove-source="${e(source.id)}" aria-label="移除资料 ${e(source.name)}">${icon('close')}</button></div>`).join('') || uiHtml('<p class="sources-empty">还没有添加资料。<br>项目介绍、会议记录、数据说明都可以。</p>');
+  $('sources-list').innerHTML = sources.map(source => uiHtml`<div class="source-item"><label><input type="checkbox" data-source-toggle="${e(source.id)}" ${source.enabled !== false ? 'checked' : ''}>${icon('doc')}<span><strong>${e(source.name)}</strong><small>${source.text.length.toLocaleString()} 字符 · ${source.enabled !== false ? t('随任务发送') : t('已停用')}</small></span></label>${isCodeSource(source.name) ? uiHtml`<button type="button" class="text-button" data-replace-code="${e(source.id)}">更新代码</button>` : ''}<button class="icon-button" data-remove-source="${e(source.id)}" aria-label="移除资料 ${e(source.name)}">${icon('close')}</button></div>`).join('') || uiHtml('<p class="sources-empty">还没有添加资料。<br>项目介绍、会议记录、数据说明都可以。</p>');
   updateWritingNote();
 }
 function updateWritingNote() {
@@ -515,17 +517,41 @@ async function readTextFile(file) {
   try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return new TextDecoder('gb18030').decode(bytes); }
 }
 async function addSources(files) {
-  if (!state.doc) return;
+  const doc = state.doc;
+  if (!doc) return;
   const pending = [];
   for (const file of files) {
-    if (!/\.(txt|md|markdown|csv|docx|pdf|xlsx|xlsm|pptx)$/i.test(file.name)) throw new Error(t('参考资料支持文本、Word、Excel、PPT 和 PDF 文件。'));
+    if (!isCodeSource(file.name) && !/\.(txt|md|markdown|csv|docx|pdf|xlsx|xlsm|pptx)$/i.test(file.name)) throw new Error(t('请选择受支持的代码、文本或 Office 资料。'));
     const text = /\.(docx|pdf|xlsx|xlsm|pptx)$/i.test(file.name) ? (await officeUI.uploadAndExtract(file)).text : await readTextFile(file);
     if (text.length > 300_000) throw new Error(t`「${file.name}」超过单份 30 万字符限制。`);
     pending.push({ id: crypto.randomUUID(), name: file.name.slice(0, 200), text, enabled: true });
   }
-  if (state.doc.sources.length + pending.length > 20) throw new Error(t('每篇文档最多 20 份参考资料。'));
-  if ([...state.doc.sources, ...pending].reduce((sum, source) => sum + source.text.length, 0) > 500_000) throw new Error(t('资料总量不能超过 50 万字符。'));
-  state.doc.sources.push(...pending); state.doc._dirty = true; await saveCurrent(); renderSources(); toast(t`已添加 ${pending.length} 份参考资料`);
+  if (state.doc !== doc) return;
+  const names = new Set(doc.sources.map(source => source.name));
+  for (const source of pending) {
+    if (isCodeSource(source.name) && names.has(source.name)) throw new Error(t('已有同名代码资料，请使用「更新代码」或给另一份文件改名。'));
+    names.add(source.name);
+  }
+  if (doc.sources.length + pending.length > 20) throw new Error(t('每篇文档最多 20 份参考资料。'));
+  if ([...doc.sources, ...pending].reduce((sum, source) => sum + source.text.length, 0) > 500_000) throw new Error(t('资料总量不能超过 50 万字符。'));
+  doc.sources.push(...pending); doc._dirty = true; await saveCurrent(); renderSources(); toast(t`已添加 ${pending.length} 份参考资料`);
+}
+
+async function replaceCodeSource(file, doc, source) {
+  if (source.name !== file.name) throw new Error(t('请选择同名代码文件的新版。'));
+  const text = await readTextFile(file);
+  if (state.doc !== doc || !doc.sources.includes(source)) return;
+  if (state.busy) throw new Error(t('请先停止生成任务，再更新代码。'));
+  if (text.length > 300_000) throw new Error(t`「${file.name}」超过单份 30 万字符限制。`);
+  if (doc.sources.reduce((sum, item) => sum + (item === source ? text.length : item.text.length), 0) > 500_000) throw new Error(t('资料总量不能超过 50 万字符。'));
+  source.text = text;
+  doc._dirty = true;
+  await saveCurrent();
+  if (state.doc === doc) {
+    renderSources();
+    toast(t('代码已更新，可打开「依据」复核受影响的段落。'));
+    await qualityUI?.openEvidence();
+  }
 }
 function clearFragment({ keepRewrite = false } = {}) {
   state.selection = null;
@@ -1037,8 +1063,27 @@ function bindEvents() {
   $('toggle-key').onclick = () => { $('provider-key').type = $('provider-key').type === 'password' ? 'text' : 'password'; };
   $('assistant-model').onchange = async () => { const previous = state.activeProviderId; state.activeProviderId = $('assistant-model').value; try { await api('/api/active-provider', { method: 'PUT', body: { id: state.activeProviderId } }); renderModelPicker(); } catch (error) { state.activeProviderId = previous; renderModelPicker(); toast(error.message, true); } };
   $('writing-tab').onclick = () => switchAssistant('writing'); $('sources-tab').onclick = () => switchAssistant('sources');
+  $('source-file').accept += `,${codeExtensions}`;
   $('add-source').onclick = () => $('source-file').click(); $('source-file').onchange = async event => { try { await addSources([...event.target.files]); } catch (error) { toast(error.message, true); } finally { event.target.value = ''; } };
-  $('sources-list').onclick = event => { const button = event.target.closest('[data-remove-source]'); if (button) { state.doc.sources = state.doc.sources.filter(item => item.id !== button.dataset.removeSource); state.doc._dirty = true; renderSources(); saveCurrent().catch(error => toast(error.message, true)); } };
+  $('sources-list').onclick = event => {
+    const replace = event.target.closest('[data-replace-code]');
+    if (replace) {
+      const doc = state.doc;
+      const source = doc?.sources.find(item => item.id === replace.dataset.replaceCode);
+      if (!source) return;
+      const picker = $('code-source-file');
+      picker.accept = codeExtensions;
+      picker.onchange = async () => {
+        const file = picker.files[0];
+        picker.value = '';
+        if (file) await replaceCodeSource(file, doc, source).catch(error => toast(error.message, true));
+      };
+      picker.click();
+      return;
+    }
+    const button = event.target.closest('[data-remove-source]');
+    if (button) { state.doc.sources = state.doc.sources.filter(item => item.id !== button.dataset.removeSource); state.doc._dirty = true; renderSources(); saveCurrent().catch(error => toast(error.message, true)); }
+  };
   $('sources-list').onchange = event => { if (event.target.dataset.sourceToggle) { state.doc.sources.find(item => item.id === event.target.dataset.sourceToggle).enabled = event.target.checked; state.doc._dirty = true; renderSources(); saveCurrent().catch(error => toast(error.message, true)); } };
   document.querySelectorAll('[data-quick]').forEach(button => { button.onclick = () => {
     if (state.busy) return;

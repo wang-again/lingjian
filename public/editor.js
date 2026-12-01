@@ -33,15 +33,17 @@ function inline(text) {
 }
 export function markdownToHtml(markdown) {
   const lines = String(markdown || '').replace(/\r\n?/g, '\n').split('\n');
-  const output = []; let paragraph = [], list = null, code = null;
+  const output = []; let paragraph = [], list = null, code = null, fence = 0;
   const flush = () => { if (paragraph.length) { output.push(`<p>${paragraph.map(inline).join('<br>')}</p>`); paragraph = []; } };
   const closeList = () => { if (list) { output.push(`</${list}>`); list = null; } };
   const cells = line => line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(cell => cell.trim());
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (/^\s*```/.test(line)) {
+    const marker = /^\s*(`{3,})([^`]*)$/.exec(line);
+    if (marker && (code === null || (marker[1].length >= fence && !marker[2].trim()))) {
       flush(); closeList();
-      if (code !== null) { output.push(`<pre><code>${escapeHtml(code.join('\n'))}</code></pre>`); code = null; } else code = [];
+      if (code !== null) { output.push(`<pre><code>${escapeHtml(code.join('\n'))}</code></pre>`); code = null; }
+      else { code = []; fence = marker[1].length; }
       continue;
     }
     if (code !== null) { code.push(line); continue; }
@@ -93,6 +95,7 @@ export function editorBlocks(element, { withImages = false } = {}) {
   function walk(node) {
     if (node.nodeType === Node.TEXT_NODE) { if (node.textContent.trim()) blocks.push({ type: 'paragraph', text: node.textContent }); return; }
     const name = node.nodeName;
+    if (name === 'PRE') { blocks.push({ type: 'code', text: node.textContent }); return; }
     if (name === 'TABLE') { blocks.push({ type: 'table', rows: [...node.rows].map(row => [...row.cells].map(tableCell)) }); return; }
     if (name === 'UL' || name === 'OL') {
       for (const li of [...node.children]) {
@@ -154,6 +157,12 @@ export function editorMarkdown(element) {
     if (block.type === 'heading') return `${'#'.repeat(block.level + 1)} ${value}`;
     if (block.type === 'list') return `${block.ordered ? '1.' : '-'} ${value}`;
     if (block.type === 'quote') return `> ${value}`;
+    if (block.type === 'code') {
+      let size = 3;
+      for (const match of value.matchAll(/`+/g)) size = Math.max(size, match[0].length + 1);
+      const fence = '`'.repeat(size);
+      return `${fence}\n${value}\n${fence}`;
+    }
     if (block.type === 'table') return block.rows.map((row, i) => `| ${row.map(cell).join(' | ')} |${i === 0 ? '\n| ' + row.map(() => '---').join(' | ') + ' |' : ''}`).join('\n');
     return value;
   }).join('\n\n');

@@ -16,6 +16,13 @@ const CLAIM_STATUS = {
   broken: { label: t('引用失效'), tone: 'bad' }
 };
 const ISSUE_CATEGORY = { 'project-rule': t('项目审稿规则'), placeholder: t('占位内容'), structure: t('结构'), table: t('表格'), citation: t('引用'), brief: t('简报'), evidence: t('依据'), consistency: t('一致性'), content: t('内容') };
+const CODE_STATUS = {
+  current: { label: t('代码引用位置可核对'), tone: 'ok' },
+  changed: { label: t('代码已变更，段落待复核'), tone: 'warn' },
+  ambiguous: { label: t('存在多份同名代码'), tone: 'bad' },
+  missing: { label: t('代码文件或行号无法核对'), tone: 'bad' },
+  unconfirmed: { label: t('代码依据待确认'), tone: 'warn' }
+};
 const GRADE = {
   ready: { label: t('未发现阻断项'), tone: 'ready' },
   review: { label: t('建议确认后交付'), tone: 'review' },
@@ -55,7 +62,8 @@ function refreshIndicators() {
   const percent = briefPercent(current.brief);
   setBadge('brief-state', current.brief ? `${percent}%` : t('未填'), current.brief ? (percent >= 70 ? 'ok' : 'warn') : 'warn');
   const ledger = current.evidence;
-  setBadge('evidence-state', isStale(ledger) ? t('过期') : ledger ? `${ledger.summary.total}` : '', isStale(ledger) ? 'stale' : ledger?.summary.broken ? 'bad' : 'ok');
+  const codeNeedsReview = ledger?.code?.rows.some(row => row.status !== 'current');
+  setBadge('evidence-state', isStale(ledger) ? t('过期') : ledger ? `${ledger.summary.total + (ledger.code?.rows.length || 0)}` : '', isStale(ledger) ? 'stale' : ledger?.summary.broken ? 'bad' : codeNeedsReview ? 'warn' : 'ok');
   const report = current.delivery;
   setBadge('delivery-state', isStale(report) ? t('过期') : report ? ({ ready: t('通过'), review: t('待确认'), blocked: t('需处理') })[report.grade] : '', isStale(report) ? 'stale' : report?.grade === 'blocked' ? 'bad' : report?.grade === 'review' ? 'warn' : 'ok');
 }
@@ -119,19 +127,40 @@ function openBrief() {
   };
 }
 
-async function openEvidence() {
+async function openEvidence(confirmCodeReference) {
   const current = doc();
   if (!current) { app.toast(t('请先新建或导入文档。')); return; }
   if (app.state.busy) { app.toast(t('请先停止生成任务，再检查依据。'), true); return; }
-  await app.flushSave();
   try {
-    const result = await app.api(`/api/documents/${current.id}/evidence`, { method: 'POST', body: { revision: current.revision } });
+    const reviewedRevision = lastLedger?.forRevision;
+    await app.flushSave();
+    if (doc() !== current) return;
+    if (confirmCodeReference && current.revision !== reviewedRevision) throw new Error(t('检查结果已更新。请重新检查后再确认。'));
+    const result = await app.api(`/api/documents/${current.id}/evidence`, { method: 'POST', body: { revision: current.revision, confirmCodeReference } });
+    if (result.confirmation && current.revision < result.forRevision) Object.assign(current, result.confirmation, { revision: result.forRevision });
+    if (doc() !== current) return;
     current.evidence = { ...result.evidence, forRevision: result.forRevision };
     lastLedger = current.evidence; lastReport = null; view = 'evidence'; filter = 'all';
     showPanel('EVIDENCE LEDGER', '依据台账', '逐条核对正文说法与资料原文；只证明所给资料是否支持该说法。');
     renderEvidence();
     refreshIndicators();
   } catch (error) { app.toast(error.message, true); }
+}
+
+function renderCodeEvidence(ledger) {
+  if (!ledger.code?.rows.length) return '';
+  const rows = ledger.code.rows.map((row, index) => ({ row, index }));
+  rows.sort((a, b) => Number(a.row.status === 'current') - Number(b.row.status === 'current'));
+  const stale = isStale(ledger);
+  return uiHtml`<section class="code-evidence"><h3>代码引用与变更</h3><p class="quality-note">代码行号核对帮助定位出处。请根据原文确认行为描述和实际验收结果。</p>${ledger.code.truncated ? uiHtml('<p class="quality-note">本次最多核对前 80 处代码引用。</p>') : ''}
+    <div class="claim-list">${rows.map(({ row, index }) => {
+      const status = CODE_STATUS[row.status];
+      const confirm = ['changed', 'unconfirmed'].includes(row.status);
+      return uiHtml`<article class="claim-row"><div class="claim-head"><span class="status-pill" data-tone="${status.tone}">${e(status.label)}</span><span>${e(row.key)}</span></div><p class="claim-text">${e(row.text)}</p>
+        ${row.previous && row.status !== 'current' ? uiHtml`<div class="claim-source"><span>原代码片段</span></div><pre class="claim-quote">${e(row.previous)}</pre>` : ''}
+        ${row.current ? uiHtml`<div class="claim-source"><span>当前代码片段</span></div><pre class="claim-quote">${e(row.current)}</pre>` : ''}
+        <div class="quality-toolbar"><button class="text-button claim-locate" data-locate-code="${index}" ${stale ? 'disabled' : ''}>${icon('search')}定位正文</button>${confirm ? uiHtml`<button class="secondary compact" data-confirm-code="${index}" ${stale ? 'disabled' : ''}>确认所有同位置引用</button>` : ''}</div></article>`;
+    }).join('')}</div></section>`;
 }
 
 function showDelivery(report) {
@@ -200,7 +229,8 @@ function renderEvidence() {
       <div class="quality-stat"><strong>${s.broken}</strong><span>引用失效</span></div>
     </div>
     <div class="quality-toolbar"><div class="quality-filters">${filters.map(([key, label]) => `<button data-claim-filter="${key}" aria-pressed="${filter === key}" class="${filter === key ? 'selected' : ''}">${e(label)}</button>`).join('')}</div><button class="text-button" id="quality-copy">复制台账</button></div>
-    <div class="claim-list">${rows || `<div class="quality-empty">${ledger.claims.length ? t('当前筛选下没有条目。') : t('正文中还没有可核对的关键说法。带数字、引用或事实性表述的句子会出现在这里。')}</div>`}</div>
+    ${renderCodeEvidence(ledger)}
+    <div class="claim-list">${rows || (ledger.code?.rows.length && !ledger.claims.length ? '' : `<div class="quality-empty">${ledger.claims.length ? t('当前筛选下没有条目。') : t('正文中还没有可核对的关键说法。带数字、引用或事实性表述的句子会出现在这里。')}</div>`)}</div>
     <p class="quality-note">${s.sources} 份启用资料 · ${ledger.claims.filter(claim => claim.citations.length).length} 条带引用标记 · 检查于 ${new Date(ledger.at).toLocaleString(language)}</p>
     <details class="quality-notes"><summary>检查范围与说明</summary><ul>${s.notes.map(note => `<li>${e(note)}</li>`).join('')}</ul></details>`;
 }
@@ -321,6 +351,11 @@ function copyLedger() {
     if (claim.source) lines.push(`  来源：${claim.source.name} · ${claim.source.location}`);
     if (claim.note) lines.push(`  说明：${claim.note}`);
   }
+  for (const row of ledger.code?.rows || []) {
+    lines.push(`[${CODE_STATUS[row.status].label}] ${row.text}`);
+    if (row.previous && row.status !== 'current') lines.push(`  ${t('原代码片段')}\n${row.previous}`);
+    if (row.current) lines.push(`  ${t('当前代码片段')}\n${row.current}`);
+  }
   lines.push('', ...ledger.summary.notes.map(note => `- ${note}`));
   navigator.clipboard.writeText(lines.join('\n')).then(() => app.toast(t('台账已复制'))).catch(() => app.toast(t('复制失败，请手动选择文本。'), true));
 }
@@ -400,6 +435,20 @@ function bind() {
     const confirmButton = event.target.closest('[data-confirm-issue]');
     if (confirmButton) { confirmIssue(confirmButton); return; }
     if (event.target.closest('#quality-copy')) { copyLedger(); return; }
+    const codeButton = event.target.closest('[data-confirm-code], [data-locate-code]');
+    if (codeButton) {
+      const row = lastLedger?.code?.rows[Number(codeButton.dataset.confirmCode ?? codeButton.dataset.locateCode)];
+      if (!row) return;
+      if (codeButton.hasAttribute('data-confirm-code')) {
+        codeButton.disabled = true;
+        openEvidence(row.key).finally(() => { codeButton.disabled = isStale(lastLedger); });
+      } else {
+        const node = editorBlocks()[row.paragraph];
+        if (node && plain(node.textContent).includes(plain(row.marker))) flash(node);
+        else if (!locateText(row.text)) app.toast(t('正文已修改，未找到这条说法。请重新检查依据。'), true);
+      }
+      return;
+    }
     const claimButton = event.target.closest('[data-locate-claim]');
     if (claimButton) {
       const claim = lastLedger?.claims[Number(claimButton.dataset.locateClaim)];

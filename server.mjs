@@ -7,6 +7,7 @@ import { templates } from './lib/templates.mjs';
 import { normalizeBrief } from './lib/document-brief.mjs';
 import { distillTemplate } from './lib/template-distill.mjs';
 import { buildEvidenceLedger } from './lib/evidence.mjs';
+import { captureCodeEvidence, checkCodeEvidence } from './lib/code-evidence.mjs';
 import { runDeliveryCheck, trackDeliveryIssues } from './lib/delivery-check.mjs';
 import { updateAnnotations } from './lib/annotations.mjs';
 import { sectionMap, moveSection, removeSection, insertSection } from './lib/sections.mjs';
@@ -41,6 +42,11 @@ function string(value, max, label) {
   if (typeof value !== 'string' || value.length > max) throw new UserError(`${label}格式不正确或超过长度限制。`);
   return value;
 }
+function documentEvidence(document, sources) {
+  const evidence = buildEvidenceLedger({ html: document.html, sources, brief: document.brief || null });
+  const code = checkCodeEvidence(document.html, document.sources, document.codeEvidence);
+  return code.rows.length ? { ...evidence, code } : evidence;
+}
 function validateDocument(input, previous, { customTemplates = [] } = {}) {
   const title = string(input.title, 200, '标题').trim() || '未命名文档';
   const html = string(input.html, 1_000_000, '正文');
@@ -61,7 +67,8 @@ function validateDocument(input, previous, { customTemplates = [] } = {}) {
   const locks = previous?.locks && typeof previous.locks === 'object' ? previous.locks : {};
   const projectId = previous?.projectId || null;
   const annotations = previous?.annotations || [];
-  return trackAiEdit(previous, { id: previous?.id || crypto.randomUUID(), title, html, templateId, brief: brief || null, sources, history: history.slice(0, 20), revision: (previous?.revision || 0) + 1, createdAt: previous?.createdAt || new Date().toISOString(), updatedAt: new Date().toISOString(), evidence: previous?.evidence || null, delivery: previous?.delivery || null, annotations, tasks, locks, projectId }, input.aiCheckpoint);
+  const codeEvidence = captureCodeEvidence(html, sources, previous?.codeEvidence);
+  return trackAiEdit(previous, { id: previous?.id || crypto.randomUUID(), title, html, templateId, brief: brief || null, sources, history: history.slice(0, 20), revision: (previous?.revision || 0) + 1, createdAt: previous?.createdAt || new Date().toISOString(), updatedAt: new Date().toISOString(), evidence: previous?.evidence || null, delivery: previous?.delivery || null, annotations, tasks, locks, projectId, ...(codeEvidence.length ? { codeEvidence } : {}) }, input.aiCheckpoint);
 }
 function validateCustomTemplate(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new UserError('模板格式不正确。');
@@ -383,12 +390,20 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
       if (req.method === 'POST' && qualityMatch) {
         const [, id, action] = qualityMatch;
         const input = await readJson(req, 4000);
-        let evidence, report, revision;
+        let evidence, report, revision, confirmation;
         await store.updateDocuments(documents => {
           const document = documents.find(item => item.id === id);
           if (!document) throw new UserError('文档不存在。请刷新页面。', 404);
           if (!Number.isSafeInteger(input?.revision) || input.revision !== document.revision) throw new UserError('文档已更新。请等待保存完成后重新检查。', 409);
-          evidence = buildEvidenceLedger({ html: document.html, sources: mergeSources(document.sources, projectFor(document)), brief: document.brief || null });
+          if (action === 'evidence' && input.confirmCodeReference !== undefined) {
+            const rows = checkCodeEvidence(document.html, document.sources, document.codeEvidence).rows;
+            if (!rows.some(row => row.key === input.confirmCodeReference && ['changed', 'unconfirmed'].includes(row.status))) throw new UserError('这条代码引用无法确认，请重新检查依据。', 409);
+            document.codeEvidence = captureCodeEvidence(document.html, document.sources, document.codeEvidence, input.confirmCodeReference);
+            document.revision++;
+            document.updatedAt = new Date().toISOString();
+            confirmation = { codeEvidence: document.codeEvidence, updatedAt: document.updatedAt };
+          }
+          evidence = documentEvidence(document, mergeSources(document.sources, projectFor(document)));
           document.evidence = { ...evidence, forRevision: document.revision };
           if (action === 'delivery-check') {
             const result = runDeliveryCheck({ document: withProjectSources(document), ledger: evidence });
@@ -397,7 +412,7 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
           revision = document.revision;
           return documents;
         });
-        return send(200, action === 'delivery-check' ? { report, evidence, forRevision: revision } : { evidence, forRevision: revision });
+        return send(200, action === 'delivery-check' ? { report, evidence, forRevision: revision } : { evidence, forRevision: revision, ...(confirmation ? { confirmation } : {}) });
       }
       // —— 章节工作台：结构读取、章节调整、任务队列 ——
       const idPath = suffix => new RegExp(`^/api/documents/([a-zA-Z0-9-]{1,80})/${suffix}$`);
@@ -580,7 +595,7 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
           } else if (task.kind === 'evidence' || task.kind === 'check') {
             const check = taskActivity(activity, task.kind === 'check' ? '运行交付检查' : '核对正文依据');
             const scoped = withProjectSources(document);
-            ledger = buildEvidenceLedger({ html: document.html, sources: scoped.sources, brief: document.brief || null });
+            ledger = documentEvidence(document, scoped.sources);
             if (task.kind === 'check') report = runDeliveryCheck({ document: scoped, ledger });
             message = task.kind === 'check' ? `体检完成：${report.grade}` : `核出 ${ledger.summary.total} 条关键说法`;
             check(report?.grade === 'blocked' || report?.grade === 'review' ? 'attention' : 'done');
