@@ -12,6 +12,7 @@ import { updateAnnotations } from './lib/annotations.mjs';
 import { sectionMap, moveSection, removeSection, insertSection } from './lib/sections.mjs';
 import { normalizeTasks, normalizeLocks, nextQueued, resolveTaskSection, scopedDocument, chapterInstruction, applyChapterResult, applyWholeResult } from './lib/chapter-tasks.mjs';
 import { normalizeProject, addProjectSources, searchProject, mergeSources, PROJECT_LIMITS } from './lib/projects.mjs';
+import { addReviewRule } from './lib/project-review.mjs';
 import { runBatchAudit, BATCH_LIMIT } from './lib/batch-audit.mjs';
 import { validateRecipe, builtinRecipes, recipeFromTasks, tasksFromRecipe, RECIPE_LIMIT } from './lib/recipes.mjs';
 import { UserError, validateProvider, runModel, endpointFor, listProviderModels, connectionDiagnostic } from './lib/providers.mjs';
@@ -202,7 +203,7 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
       }
       if (accounts) {
         accounts.limit(`api:${session.user.id}`, 300, 60_000);
-        const expensive = req.method !== 'GET' && /\/api\/(generate|providers\/(test|models)|office\/(agent|call|extract|upload|docx-preview|review\/apply))$/.test(path);
+        const expensive = req.method !== 'GET' && /\/api\/(generate|providers\/(test|models)|office\/(agent|call|extract|upload|docx-preview|convert-doc|selection(?:\/save)?|review\/apply))$/.test(path);
         if (expensive) {
           accounts.limit(`work:${session.user.id}`, 30, 60_000);
           const userId = session.user.id, activeForUser = activeByUser.get(userId) || 0;
@@ -219,7 +220,10 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
       if (requestAbort.signal.aborted || session.abort?.signal.aborted) throw new UserError('会话已结束。', 401);
       // 项目资料与会话内的文档资料合并后交给写作、依据与体检，保证三处看到同一份资料集合。
       const projectFor = document => (store.state.projects || []).find(item => item.id === document?.projectId) || null;
-      const withProjectSources = document => ({ ...document, sources: mergeSources(document.sources, projectFor(document)) });
+      const withProjectSources = document => {
+        const project = projectFor(document);
+        return { ...document, sources: mergeSources(document.sources, project), reviewRules: project?.reviewRules || [] };
+      };
       const recipeList = () => [...builtinRecipes(), ...(store.state.recipes || [])];
       const token = session.token, secrets = new Map();
       for (const provider of store.state.providers) {
@@ -387,7 +391,7 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
           evidence = buildEvidenceLedger({ html: document.html, sources: mergeSources(document.sources, projectFor(document)), brief: document.brief || null });
           document.evidence = { ...evidence, forRevision: document.revision };
           if (action === 'delivery-check') {
-            const result = runDeliveryCheck({ document: { ...document, sources: mergeSources(document.sources, projectFor(document)) }, ledger: evidence });
+            const result = runDeliveryCheck({ document: withProjectSources(document), ledger: evidence });
             report = document.delivery = trackDeliveryIssues(result, document.delivery, document.revision);
           }
           revision = document.revision;
@@ -423,7 +427,7 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
           const document = documents.find(item => item.id === documentId);
           if (!document) throw new UserError('文档不存在。请刷新页面。', 404);
           report = document.delivery;
-          if (!report || report.forRevision !== document.revision || input.at !== report.at) {
+          if (!report || report.forRevision !== document.revision || input.at !== report.at || (report.reviewRulesKey || '') !== (projectFor(document)?.reviewRules || []).map(rule => rule.id).join(',')) {
             throw new UserError('检查结果已更新。请重新检查后再确认。', 409);
           }
           const issue = report.issues.find(item => item.id === issueId);
@@ -631,11 +635,29 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
       }
       const projectMatch = /^\/api\/projects\/(project-[a-zA-Z0-9-]{1,40})(\/.*)?$/.exec(path);
       if (projectMatch) {
+        const rest = projectMatch[2] || '';
+        const inputLimit = rest === '/sources' ? 2_000_000 : !rest ? 20_000 : 4000;
+        const input = ['POST', 'PATCH'].includes(req.method) ? await readJson(req, inputLimit) : {};
         const project = (store.state.projects || []).find(item => item.id === projectMatch[1]);
         if (!project) throw new UserError('项目不存在，可能已被删除。', 404);
-        const rest = projectMatch[2] || '';
+        const ruleRoute = /^\/review-rules(?:\/([a-zA-Z0-9-]{1,80}))?$/.exec(rest);
+        if (ruleRoute) {
+          const ruleId = ruleRoute[1];
+          if (req.method === 'GET' && !ruleId) return send(200, { rules: project.reviewRules || [] });
+          if ((req.method === 'POST' && !ruleId) || (req.method === 'DELETE' && ruleId)) {
+            const rules = ruleId ? (project.reviewRules || []).filter(rule => rule.id !== ruleId)
+              : addReviewRule(project, store.state.documents.find(item => item.id === input.documentId), input.annotationId, input.kind);
+            const updated = { ...project, reviewRules: rules, updatedAt: new Date().toISOString() };
+            store.state.projects = store.state.projects.map(item => item.id === project.id ? updated : item);
+            try { await store.persist(); }
+            catch (error) {
+              store.state.projects = store.state.projects.map(item => item === updated ? project : item);
+              throw error;
+            }
+            return send(200, { rules });
+          }
+        }
         if (req.method === 'PATCH' && !rest) {
-          const input = await readJson(req, 20_000);
           const next = { ...project, name: string(input.name ?? project.name, PROJECT_LIMITS.name, '项目名称').trim() || project.name, description: string(input.description ?? project.description ?? '', PROJECT_LIMITS.description, '项目说明').trim(), updatedAt: new Date().toISOString() };
           store.state.projects = store.state.projects.map(item => item.id === project.id ? next : item);
           await store.persist();
@@ -644,11 +666,10 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
         if (req.method === 'DELETE' && !rest) {
           store.state.projects = store.state.projects.filter(item => item.id !== project.id);
           // 解绑文档但保留正文与资料，删项目不应该连带删内容。
-          await store.updateDocuments(documents => documents.map(document => document.projectId === project.id ? { ...document, projectId: null } : document));
+          await store.updateDocuments(documents => documents.map(document => document.projectId === project.id ? { ...document, projectId: null, delivery: null } : document));
           return send(200, { ok: true, projects: store.state.projects });
         }
         if (req.method === 'POST' && rest === '/sources') {
-          const input = await readJson(req, 2_000_000);
           const sources = Array.isArray(input.sources) ? input.sources : [input];
           if (!sources.length || sources.length > 10) throw new UserError('一次最多添加 10 份资料。');
           let next;
@@ -666,7 +687,6 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
           return send(200, { project: next });
         }
         if (req.method === 'POST' && rest === '/search') {
-          const input = await readJson(req, 4000);
           const query = string(input.query ?? '', 200, '检索词').trim();
           if (!query) throw new UserError('请填写要查的内容。');
           return send(200, searchProject(project, query, { limit: 12 }));
@@ -681,6 +701,7 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
         await store.updateDocuments(documents => {
           const current = documents.find(item => item.id === bindMatch[1]);
           if (!current) throw new UserError('文档不存在。请刷新页面。', 404);
+          if (current.projectId !== projectId) current.delivery = null;
           current.projectId = projectId;
           document = current;
           return documents;

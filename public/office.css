@@ -118,3 +118,25 @@
   .file-entry summary svg { grid-column: 3; grid-row: 1; }
   .file-head > :last-child { display: none; }
 }
+
+.office-selection > p { margin: 8px 0; overflow-wrap: anywhere; }
+.office-selection-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; margin: 12px 0; }
+.office-selection-controls label { display: grid; gap: 4px; font-size: 14px; }
+.office-selection-controls input, .office-selection-controls select { max-width: 100%; padding: 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); color: var(--ink); }
+.impact-hit { display: flex; align-items: flex-start; gap: .6rem; margin: .8rem 0; overflow-wrap: anywhere; }
+.impact-hit input { flex: none; width: auto; }
+.impact-hit del { text-decoration: line-through; }
+.impact-hit ins { font-weight: 650; }
+.office-selection-grid { overflow: auto; max-height: 55vh; }
+.office-selection-grid table { border-collapse: collapse; min-width: 100%; }
+.office-selection-grid th, .office-selection-grid td { border: 1px solid var(--line); }
+.office-selection-grid th { padding: 6px; font-size: 14px; background: var(--surface-subtle); }
+.office-selection-grid td button { min-width: 92px; min-height: 40px; width: 100%; display: grid; gap: 4px; padding: 7px; background: var(--surface); color: var(--ink); text-align: left; }
+.office-selection-grid td button small { color: var(--muted); font-size: 13px; }
+.office-selection-grid td button span { max-width: 220px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.office-selection-grid button:hover, .office-selection-grid button[aria-pressed="true"], .office-selection-grid button.has-draft { background: var(--accent-soft); }
+.office-selection button[aria-pressed="true"], .office-selection button.has-draft { outline: 2px solid var(--accent); outline-offset: -2px; }
+.office-selection-pdf { position: relative; max-width: 760px; background: #fff; margin: 12px auto; }
+.office-selection-pdf img { display: block; width: 100%; height: auto; }
+.office-selection-pdf button { position: absolute; padding: 0; background: transparent; }
+.office-selection-pdf button:hover, .office-selection-pdf button[aria-pressed="true"], .office-selection-pdf button.has-draft { background: #1980703d; }

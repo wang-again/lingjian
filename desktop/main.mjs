@@ -77,12 +77,13 @@ async function start() {
   const isWorkspaceFrame = event => event.sender === mainWindow?.webContents
     && event.senderFrame && event.senderFrame === event.sender.mainFrame
     && new URL(event.senderFrame.url).origin === origin;
-  ipcMain.handle('desktop:editor-menu', (event, hasSelection, canRewrite, language) => {
+  ipcMain.handle('desktop:editor-menu', (event, hasSelection, canRewrite, language, canGuard) => {
     if (!isWorkspaceFrame(event)) return false;
     const english = language === 'en';
     const items = resolve => [
       ...(canRewrite === true ? [
         { label: english ? 'Rewrite selection with AI' : 'AI 修改选区', click: () => resolve(true) },
+        ...(canGuard === true ? [{ label: english ? 'Polish and preserve meaning' : '润色并保留原意', click: () => resolve('guard') }] : []),
         { type: 'separator' },
       ] : []),
       { label: english ? 'Cut' : '剪切', role: 'cut', enabled: hasSelection === true },

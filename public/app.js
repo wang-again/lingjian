@@ -1,6 +1,8 @@
 import { changeLanguage, language, localizePage, t, uiHtml } from './i18n.js';
 import {createLiveEdit} from './live-edit.js';
 import { escapeHtml as e, sanitizeHtml, markdownToHtml, docxContent, editorMarkdown } from './editor.js';
+import { changedMeaning } from './meaning-guard.js';
+import { reviewImpact } from './impact-review.js';
 import { initOffice } from './office.js';
 import { initAdmin } from './admin.js';
 import { initQuality } from './quality.js';
@@ -536,8 +538,9 @@ function clearFragment({ keepRewrite = false } = {}) {
     : t('输入写作要求');
   $('selection-status').textContent = t('A4 文档 · 自由编辑');
 }
-function attachSelection(fragment) {
+function attachSelection(fragment, guard = false) {
   if (state.busy || !fragmentIsCurrent($('editor'), fragment, state.doc?.id)) return;
+  fragment.guard = guard;
   state.selection = fragment; $('task-mode').value = 'rewrite';
   updateWritingNote();
   const parts = [fragment.tables && `${fragment.tables} 个表格`, fragment.images.length && `${fragment.images.length} 张图片`, `${fragment.range.toString().length} 字`].filter(Boolean);
@@ -550,11 +553,16 @@ function attachSelection(fragment) {
   switchAssistant('writing');
   const prompt = $('writing-prompt');
   prompt.placeholder = t('想怎样修改这个片段？例如：精简表述、补充一列、调整图片说明……');
+  if (guard) {
+    $('fragment-label').textContent += ' · ' + t('保留原意');
+    if (!prompt.value.trim()) prompt.value = t('润色所选文字。');
+  }
   prompt.focus();
 }
 
 function showBrowserEditorMenu(event, fragment, range) {
   const menu = $('editor-context-menu');
+  menu.querySelector('[data-editor-action="guard"]').disabled = fragment.rich;
   menu.hidePopover();
   menu.showPopover();
   menu.style.left = `${Math.max(0, Math.min(event.clientX, window.innerWidth - menu.offsetWidth))}px`;
@@ -564,7 +572,7 @@ function showBrowserEditorMenu(event, fragment, range) {
     const command = target.closest('button')?.dataset.editorAction;
     if (!command) return;
     menu.hidePopover();
-    if (command === 'rewrite') { attachSelection(fragment); return; }
+    if (command === 'rewrite' || command === 'guard') { attachSelection(fragment, command === 'guard'); return; }
     try {
       const text = command === 'paste' ? await navigator.clipboard.readText() : null;
       const editor = $('editor');
@@ -600,7 +608,8 @@ function bindEditorContextMenu(editor) {
       if (desktop?.showEditorMenu) {
         const hasSelection = selection.rangeCount > 0 && !selection.isCollapsed
           && editor.contains(selection.getRangeAt(0).commonAncestorContainer);
-        if (await desktop.showEditorMenu(hasSelection, Boolean(fragment), language)) attachSelection(fragment);
+        const action = await desktop.showEditorMenu(hasSelection, Boolean(fragment), language, Boolean(fragment && !fragment.rich));
+        if (action) attachSelection(fragment, action === 'guard');
       } else showBrowserEditorMenu(event, fragment, selection.getRangeAt(0).cloneRange());
     } catch (error) { toast(error.message, true); }
   };
@@ -697,6 +706,26 @@ function showAiReport(result) {
   }
   $('ai-report-content').innerHTML = renderResult(result);
 }
+function confirmGuardedRewrite(before, after, signal) {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise(resolve => {
+    const dialog = $('modal');
+    let accepted = false;
+    const cancel = () => { accepted = false; dialog.close(); };
+    showModal('', uiHtml`<h2>确认润色结果</h2><p>已比对显式限定词和数字，请核对整句原意。</p>
+      <strong>原文</strong><blockquote class="claim-quote">${e(before)}</blockquote>
+      <strong>模型建议</strong><blockquote class="claim-quote">${e(after)}</blockquote>
+      <div class="modal-choice"><button class="secondary" id="guard-keep">保留原文</button><button class="primary" id="guard-apply">应用润色</button></div>`);
+    dialog.addEventListener('close', () => {
+      signal.removeEventListener('abort', cancel);
+      resolve(accepted && !signal.aborted);
+    }, { once: true });
+    signal.addEventListener('abort', cancel, { once: true });
+    $('guard-keep').onclick = cancel;
+    $('guard-apply').onclick = () => { accepted = true; dialog.close(); };
+  });
+}
+
 async function generate() {
   if (state.busy) return;
   if (!state.doc) { toast(t('请先新建或导入文档。')); return; }
@@ -709,6 +738,7 @@ async function generate() {
   const doc = state.doc;
   const activity = writingTimeline.start(writingScope(doc));
   const submission = activity.record('提交写作任务', 'running');
+  const guarded = mode === 'rewrite' && selection?.guard;
   const live = result.direct ? createLiveEdit($('editor'), {mode,selection,documentId:doc.id}) : null;
   state.result = result; generationController = new AbortController();
   $('assistant-welcome').hidden = true; $('generation-result').hidden = false;
@@ -730,6 +760,16 @@ async function generate() {
   async function publish(final=false) {
     if (!result.text.trim() || result.fileTask || state.doc?.id!==doc.id) return;
     if (!result.direct) { showAiReport(result); return; }
+    if (guarded) {
+      if (!final) return;
+      result.warnings = changedMeaning(selection.range.toString(), result.text);
+      if (result.warnings.length) { result.reviewRequired = true; return; }
+      $('result-status').textContent = t('等待核对润色结果');
+      if (!await confirmGuardedRewrite(selection.range.toString(), result.text, generationController.signal)) {
+        result.keptOriginal = true;
+        return;
+      }
+    }
     const scroll=$('paper-scroll'), scrollTop=scroll.scrollTop;
     if (!live.update(result.text,final)) return;
     result.hasPreview=true; doc.html=live.html(); doc._dirty=true;
@@ -741,7 +781,7 @@ async function generate() {
   }
   try {
     await flushSave();
-    const response=await api('/api/generate',{method:'POST',signal:generationController.signal,raw:true,body:{providerId:state.activeProviderId,documentId:doc.id,revision:doc.revision,prompt,mode,outputLanguage:$('output-language').value,sourceQuery:['write','rewrite'].includes(mode)?$('source-query').value.trim():undefined,selection:mode==='rewrite'?selection.text:'',fragment:mode==='rewrite'?{rich:selection.rich,images:selection.images,anchorText:selection.rich?selection.range.toString().slice(0,1000):undefined}:undefined}});
+    const response=await api('/api/generate',{method:'POST',signal:generationController.signal,raw:true,body:{providerId:state.activeProviderId,documentId:doc.id,revision:doc.revision,prompt,mode,outputLanguage:$('output-language').value,sourceQuery:['write','rewrite'].includes(mode)?$('source-query').value.trim():undefined,selection:mode==='rewrite'?selection.text:'',fragment:mode==='rewrite'?{preserveMeaning:guarded===true,rich:selection.rich,images:selection.images,anchorText:selection.rich?selection.range.toString().slice(0,1000):undefined}:undefined}});
     submission('done');
     for await (const event of responseEvents(response.body)) {
       if(event.kind==='activity') activity.update(event.data);
@@ -793,6 +833,15 @@ async function generate() {
     const status=failedSave||(result.fileTask?t('文件任务结束 · 结果见下载链接'):result.direct?(result.hasPreview?(result.complete?t('正文修改完成 · 已自动保存，可撤回'):t('修改未完成 · 已保存接收进度，可撤回')):t('正文未改动')):(result.complete?t('结果已在中间显示'):t('结果未完成 · 已保留接收内容')));
     $('result-status').textContent=status;$('ai-edit-status').textContent=status;
     $('result-content').textContent=result.fileTask?t('文件任务不会覆盖当前正文。'):result.direct?t('正文区域显示完整修改，工具栏可撤回本轮修改。'):t('请在中间查看完整结果；返回正文不会丢失原文。');
+    if (result.keptOriginal) {
+      $('result-status').textContent = $('ai-edit-status').textContent = t('已保留原文');
+      $('result-content').textContent = result.text;
+    }
+    if (result.warnings?.length) {
+      $('result-status').textContent = $('ai-edit-status').textContent = t('检测到原意可能变化，已保留原文');
+      const labels = result.warnings.map(w => t(w.label) + ' · ' + (w.before || '—') + ' → ' + (w.after || '—'));
+      $('result-content').textContent = labels.join('\n') + '\n\n' + t('模型建议') + '\n' + result.text;
+    }
     const timing=[firstResponseMs===null?'':t`首段响应 ${(firstResponseMs/1000).toFixed(1)} 秒`,t`总耗时 ${((performance.now()-started)/1000).toFixed(1)} 秒`].filter(Boolean).join(' · ');
     $('result-usage').textContent=[usageText,timing].filter(Boolean).join(' · ');
     const outcome = result.complete ? (result.reviewRequired ? 'attention' : 'done')
@@ -876,7 +925,19 @@ function exportModal() {
 
 function bindEvents() {
   narrowWorkspace = window.matchMedia('(max-width: 1100px)');
-  officeUI = initOffice({api,toast,showModal,createDocument,beforeAgent:flushSave,getOwner:recoveryOwner,getContext:()=>({providerId:state.activeProviderId,documentId:state.doc?.id}),openSettings:()=>{setView('settings');fillProvider(activeProvider());},addSource:async source=>{
+  const checkImpact = source => reviewImpact(source, { state, showModal, flushSave, toast,
+    async saveRevision(doc, html, revision) {
+      const owner = recoveryOwner();
+      const result = await putDocument(doc, owner, {
+        title: doc.title, templateId: doc.templateId, brief: doc.brief, sources: doc.sources,
+        html, revision, snapshot: t('应用修改影响检查')
+      });
+      if (!state.documents.includes(doc) || recoveryOwner() !== owner) return;
+      if (state.doc === doc && !doc._dirty) applyDocument(result.document);
+      else if (!doc._dirty) Object.assign(doc, result.document);
+    }
+  });
+  officeUI = initOffice({api,toast,showModal,createDocument,checkImpact,beforeAgent:flushSave,getOwner:recoveryOwner,getContext:()=>({providerId:state.activeProviderId,documentId:state.doc?.id}),openSettings:()=>{setView('settings');fillProvider(activeProvider());},addSource:async source=>{
     if (!state.doc) throw new Error(t('请先创建文档。'));
     if (state.doc.sources.length>=20 || source.text.length>300000 || state.doc.sources.reduce((sum,item)=>sum+item.text.length,source.text.length)>500000) throw new Error(t('参考资料超过数量或字符限制，请移除部分资料后重试。'));
     state.doc.sources.push({id:crypto.randomUUID(),...source,enabled:true});state.doc._dirty=true;await saveCurrent();renderSources();

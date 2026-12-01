@@ -62,12 +62,14 @@ export function initAnnotations({ state, api, flushSave, toast, showModal, revea
 
   function render() {
     const items = state.doc?.annotations || [];
+    $('project-review-rules').hidden = !state.doc?.projectId;
     list.innerHTML = items.length
       ? items.map(item => uiHtml`<article class="claim-row"><div class="claim-head"><span class="status-pill">${e(item.resolved ? t('已解决') : t('待处理'))}</span></div>
         <blockquote class="claim-quote">${e(item.anchor.quote)}</blockquote>
         <p class="annotation-note">${e(item.note)}</p>
         <div class="annotation-actions">
           <button class="text-button" data-annotation="locate" data-id="${e(item.id)}">定位正文</button>
+          ${state.doc?.projectId ? uiHtml`<button class="text-button" data-annotation="rule" data-id="${e(item.id)}">保存为项目检查项</button>` : ''}
           <button class="text-button" data-annotation="reanchor" data-id="${e(item.id)}">改用当前选区</button>
           <button class="secondary compact" data-annotation="status" data-id="${e(item.id)}">${e(item.resolved ? t('重新打开') : t('标记已解决'))}</button>
         </div>
@@ -130,6 +132,51 @@ export function initAnnotations({ state, api, flushSave, toast, showModal, revea
     };
   }
 
+  function ruleDialog(current, item) {
+    const projectId = current.projectId;
+    showModal('', uiHtml`<h2>保存为项目检查项</h2><blockquote class="claim-quote">${e(item.note)}</blockquote>
+      <p>同项目文档进行全文审阅时都会使用这条意见。</p>
+      <label class="office-check"><input type="checkbox" id="rule-denominator">交付体检时也核对完成率分母</label>
+      <div class="modal-choice"><button class="primary" id="rule-save">保存检查项</button></div>`);
+    $('rule-denominator').checked = /完成率/.test(item.note) && /分母|基数|总数/.test(item.note);
+    $('rule-save').onclick = async event => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        await api(`/api/projects/${encodeURIComponent(projectId)}/review-rules`, { method: 'POST',
+          body: { documentId: current.id, annotationId: item.id, kind: $('rule-denominator').checked ? 'denominator' : 'general' } });
+        $('modal').close(); toast(t('项目检查项已保存'));
+      } catch (error) { toast(error.message, true); }
+      finally { button.disabled = false; }
+    };
+  }
+
+  $('project-review-rules').onclick = async () => {
+    const current = state.doc, projectId = current?.projectId;
+    if (!projectId) return;
+    const path = `/api/projects/${encodeURIComponent(projectId)}/review-rules`;
+    function show(rules) {
+      showModal('', uiHtml`<h2>项目审稿规则</h2>${rules.map(rule => uiHtml`<article class="issue-row"><p>${e(rule.text)}</p><small>${e(rule.kind === 'denominator' ? t('全文审阅及完成率体检') : t('全文审阅'))}</small> <button class="text-button" data-remove-rule="${e(rule.id)}">移除</button></article>`).join('') || uiHtml('<p>在文档批注上选择「保存为项目检查项」。</p>')}`);
+      $('modal-body').querySelectorAll('[data-remove-rule]').forEach(button => {
+        button.onclick = async () => {
+          button.disabled = true;
+          try {
+            const result = await api(path + '/' + encodeURIComponent(button.dataset.removeRule), { method: 'DELETE' });
+            if (button.isConnected && $('modal').open) show(result.rules);
+          } catch (error) { toast(error.message, true); button.disabled = false; }
+        };
+      });
+    }
+    try {
+      const result = await api(path);
+      if (state.doc === current && current.projectId === projectId) show(result.rules);
+    } catch (error) { toast(error.message, true); }
+  };
+  list.addEventListener('contextmenu', event => {
+    const button = event.target.closest('.claim-row')?.querySelector('[data-annotation="rule"]');
+    if (button) { event.preventDefault(); button.click(); }
+  });
+
   $('annotations-button').onclick = () => { if (panel.hidden) open(); else close(); };
   $('annotations-button').onmousedown = event => event.preventDefault();
   $('annotation-close').onclick = () => { close(); $('annotations-button').focus(); };
@@ -145,6 +192,7 @@ export function initAnnotations({ state, api, flushSave, toast, showModal, revea
     if (!item) return;
     const action = button.dataset.annotation;
     try {
+      if (action === 'rule') { ruleDialog(current, item); return; }
       if (action === 'locate') {
         const offset = findAnnotationOffset(editor.textContent, item.anchor);
         const range = offset < 0 ? null : rangeAt(editor, offset, item.anchor.quote.length);

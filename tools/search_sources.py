@@ -8,9 +8,10 @@ import zipfile
 from pathlib import Path
 
 MAX_SEGMENTS = 10000
+VALUE_HINT = re.compile(r'\d[\d,.]*\s*(?:[%％]|[万元年月日天人件份项次台套])|(?:为|[:：=])\s*\S')
 
 
-def segments(path):
+def segments(path, *, spreadsheet_rows=False):
     suffix = path.suffix.lower()
     if suffix in ('.docx', '.xlsx', '.xlsm', '.pptx'):
         with zipfile.ZipFile(path) as archive:
@@ -36,12 +37,16 @@ def segments(path):
         scanned = 0
         try:
             for sheet in book:
-                for row in sheet.iter_rows():
+                for number, row in enumerate(sheet.iter_rows(), 1):
                     scanned += len(row)
                     if scanned > 250_000:
                         raise ValueError('工作表范围过大，请拆分后检索')
-                    for cell in row:
-                        if cell.value is not None:
+                    cells = [cell for cell in row if cell.value is not None]
+                    if spreadsheet_rows and cells:
+                        location = f'工作表「{sheet.title}」，行 {number}（{cells[0].coordinate}:{cells[-1].coordinate}）'
+                        yield location, ' | '.join(str(cell.value) for cell in cells)
+                    else:
+                        for cell in cells:
                             yield f'工作表「{sheet.title}」，单元格 {cell.coordinate}', str(cell.value)
         finally:
             book.close()
@@ -83,16 +88,24 @@ def search(request):
     terms = list(dict.fromkeys(re.findall(r'\S+', request['query'])))
     hits, examined, warnings = [], [], []
     matched = 0
+    per_file_limit = request.get('per_file_limit')
+    limited_hits = False
     for file in request['files']:
         count, characters, nonempty, limited = 0, 0, False, False
+        file_hits = [] if per_file_limit else hits
+        file_matches = 0
+        empty_pdf_pages = 0
+        hit_limit = per_file_limit or request['limit']
         try:
-            for location, text in segments(Path(file['path'])):
+            for location, text in segments(Path(file['path']), spreadsheet_rows=request.get('spreadsheet_rows', False)):
                 count += 1
                 if count > MAX_SEGMENTS or characters > 2_000_000:
                     limited = True
                     break
                 characters += len(text)
                 nonempty = nonempty or bool(text.strip())
+                if per_file_limit and Path(file['path']).suffix.lower() == '.pdf' and not text.strip():
+                    empty_pdf_pages += 1
                 if len(text) > 100000:
                     limited = True
                     text = text[:100000]
@@ -101,26 +114,35 @@ def search(request):
                 if not positions:
                     continue
                 matched += 1
+                file_matches += 1
                 start = max(0, min(positions) - 70)
                 excerpt = text[start:start+360]
-                hits.append({'file': file['id'], 'name': file['name'], 'location': location,
-                             'excerpt': excerpt, 'citation': f"[资料：{file['name']}；{location}]",
-                             'score': len(positions)})
-                if len(hits) > 2 * request['limit']:
-                    hits.sort(key=lambda item: -item['score'])
-                    del hits[request['limit']:]
+                # Rank an actual value or stated field ahead of mentions in headings and background.
+                score = len(positions) + (2 if per_file_limit and VALUE_HINT.search(excerpt) else 0)
+                file_hits.append({'file': file['id'], 'name': file['name'], 'location': location,
+                                  'excerpt': excerpt, 'citation': f"[资料：{file['name']}；{location}]",
+                                  'score': score})
+                if len(file_hits) > 2 * hit_limit:
+                    file_hits.sort(key=lambda item: -item['score'])
+                    del file_hits[hit_limit:]
             examined.append({'file': file['id'], 'segments': min(count, MAX_SEGMENTS), 'limited': limited})
             if limited:
                 warnings.append({'file': file['id'], 'message': '超过单份 10000 个片段、200 万字符或单片段 10 万字符的检索范围，仅覆盖部分内容。'})
             if not nonempty:
                 warnings.append({'file': file['id'], 'message': '未提取到可检索文字；扫描件或图片内容需要 OCR。'})
+            elif empty_pdf_pages:
+                warnings.append({'file': file['id'], 'message': f'{empty_pdf_pages} 页无可检索文字，扫描内容需先做 OCR。'})
             if Path(file['path']).suffix.lower() in ('.xlsx', '.xlsm'):
                 warnings.append({'file': file['id'], 'message': '公式按表达式检索，未重算公式或核实数值。'})
         except Exception as error:
             # File contents and host paths are never used as executable instructions.
             warnings.append({'file': file['id'], 'message': f'文件未完成检索（{type(error).__name__}），请检查格式、密码或读取依赖。'})
+        if per_file_limit:
+            file_hits.sort(key=lambda item: -item['score'])
+            hits.extend(file_hits[:per_file_limit])
+            limited_hits |= file_matches > per_file_limit
     hits.sort(key=lambda item: -item['score'])
-    more = matched > request['limit']
+    more = limited_hits or matched > request['limit']
     for hit in hits:
         hit.pop('score', None)
     return {'query': request['query'], 'results': hits[:request['limit']], 'files_examined': examined,

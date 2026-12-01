@@ -15,7 +15,7 @@ const CLAIM_STATUS = {
   unverified: { label: t('无依据'), tone: 'warn' },
   broken: { label: t('引用失效'), tone: 'bad' }
 };
-const ISSUE_CATEGORY = { placeholder: t('占位内容'), structure: t('结构'), table: t('表格'), citation: t('引用'), brief: t('简报'), evidence: t('依据'), consistency: t('一致性'), content: t('内容') };
+const ISSUE_CATEGORY = { 'project-rule': t('项目审稿规则'), placeholder: t('占位内容'), structure: t('结构'), table: t('表格'), citation: t('引用'), brief: t('简报'), evidence: t('依据'), consistency: t('一致性'), content: t('内容') };
 const GRADE = {
   ready: { label: t('未发现阻断项'), tone: 'ready' },
   review: { label: t('建议确认后交付'), tone: 'review' },
@@ -144,7 +144,7 @@ function showDelivery(report) {
 async function openDelivery({ refresh = false } = {}) {
   const current = doc();
   if (!current) { app.toast(t('请先新建或导入文档。')); return; }
-  if (current.delivery && !refresh) { showDelivery(current.delivery); return; }
+  if (current.delivery && !current.projectId && !refresh) { showDelivery(current.delivery); return; }
   if (app.state.busy) { app.toast(t('请先停止生成任务，再运行体检。'), true); return; }
   await app.flushSave();
   try {
@@ -241,6 +241,7 @@ function renderDelivery() {
     <div class="quality-toolbar"><div class="quality-filters">${filters.map(([key, label]) => `<button data-issue-filter="${key}" aria-pressed="${filter === key}" class="${filter === key ? 'selected' : ''}">${e(label)} ${key === 'all' ? report.issues.length : key === 'pending' ? report.issues.length - confirmed : confirmed}</button>`).join('')}</div></div>
     ${groups || uiHtml('<div class="quality-empty">当前筛选下没有问题。</div>')}
     ${report.cleared?.length ? uiHtml`<details class="quality-notes"><summary>${e(t`复检已消失的问题（${report.cleared.length}）`)}</summary><ul>${report.cleared.map(title => `<li>${e(title)}</li>`).join('')}</ul></details>` : ''}
+    ${report.reviewEvidence?.length ? uiHtml`<details class="quality-notes"><summary>完成率与相邻计数</summary><ul>${report.reviewEvidence.map(row => `<li>${e(row.location)} · ${e(row.quote)} · ${e(row.counts)}</li>`).join('')}</ul></details>` : ''}
     <details class="quality-notes"><summary>检查范围与依据说明</summary><p>${e(report.scope)}</p><ul>${(report.evidence?.notes || []).map(note => `<li>${e(note)}</li>`).join('')}</ul></details>
     <p class="quality-note">检查于 ${new Date(report.at).toLocaleString(language)} · 得分仅反映已执行检查的严重程度，不代表内容真实或版式合格。</p>`;
 }

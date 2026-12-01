@@ -20,7 +20,8 @@ async function cleanup(directory) {
 }
 
 test('技能按任务和入口选择，选区润色与手动禁用不自动变成报告任务', async () => {
-  assert.equal(skillCatalog.length, 4);
+  assert.equal(skillCatalog.length, 5);
+  assert.equal(selectSkill('cross-file-consistency', { surface: 'comparison' }).title, '跨文件口径核对');
   assert.equal(selectSkill('auto', { surface: 'writing', prompt: '归纳资料的事实和冲突', mode: 'write' }).id, 'source-synthesis');
   assert.equal(selectSkill('auto', { surface: 'writing', prompt: '生成项目报告', mode: 'write' }).id, 'report-writing');
   assert.equal(selectSkill('auto', { surface: 'writing', prompt: '润色报告', mode: 'rewrite' }), null);
@@ -98,7 +99,7 @@ test('资料归纳到 Word 交付：实际读取、生成、自动检查，Chat/
   }); await listenHttp(upstream);
   t.after(async () => { await app.close(); await new Promise(resolve => { upstream.closeAllConnections(); upstream.close(resolve); }); await cleanup(directory); });
   const boot = await (await fetch(`${app.url}/api/bootstrap`)).json();
-  assert.equal(boot.skills.length, 4); assert.ok(!JSON.stringify(boot.skills).includes('instructions'));
+  assert.equal(boot.skills.length, 5); assert.ok(!JSON.stringify(boot.skills).includes('instructions'));
   const call = (path, body) => fetch(`${app.url}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Workspace-Token': boot.token }, body: JSON.stringify(body) });
   const uploaded = await (await call('/api/office/upload', { name: '预算.txt', base64: Buffer.from('项目预算 100 元。').toString('base64') })).json(); sourceId = uploaded.file.id;
   for (const protocol of ['chat', 'responses']) {
