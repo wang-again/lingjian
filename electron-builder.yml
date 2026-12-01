@@ -1,0 +1,31 @@
+appId: com.lingjian.documentstudio
+productName: Lingjian
+extraMetadata:
+  productName: Lingjian
+# Python tools must be accessible to the optional external interpreter.
+asar: false
+npmRebuild: false
+directories:
+  output: dist
+files:
+  - desktop/**
+  - lib/**
+  - public/**
+  - resources/**
+  - skills/**/SKILL.md
+  - skills/docx-delivery/scripts/check_docx.py
+  - tools/inspect_selection.py
+  - tools/render_docx_preview.py
+  - tools/search_sources.py
+  - server.mjs
+  - LICENSE
+  - docs/third-party.md
+win:
+  icon: design/lingjian-logo/lingjian-mark-1024.png
+  target:
+    - target: portable
+      arch: x64
+portable:
+  artifactName: ${productName}-${version}-win-${arch}.exe
+  # Electron Builder 26.18.0 uses a per-launch temporary directory with true.
+  unpackDirName: true

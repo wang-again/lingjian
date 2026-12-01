@@ -31,6 +31,7 @@ __pycache__/
 
 # 测试与验收产物
 test-results/
+/dist/
 *.log
 
 # 开发过程记录（含内部实现决策，不对外）

@@ -18,12 +18,14 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env node_modules/electron/cli.js .",
     "start:browser": "node server.mjs",
+    "build:win": "node tools/build-windows.cjs --win portable --x64 --publish never",
     "doctor": "node tools/doctor.mjs",
     "test:office": "node --test tests/office.test.mjs tests/document-editing.test.mjs tests/package-editing.test.mjs tests/paragraph-editing.test.mjs tests/table-editing.test.mjs tests/document-review.test.mjs tests/ocr.test.mjs",
     "test": "node --test tests/*.test.mjs",
     "check": "node tools/check-syntax.mjs"
   },
   "devDependencies": {
-    "electron": "44.11.5"
+    "electron": "44.11.5",
+    "electron-builder": "26.18.0"
   }
 }

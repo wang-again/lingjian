@@ -40,9 +40,16 @@ function protectWindow(window, origin, isMainWindow) {
 }
 
 async function start() {
-  loadProjectEnv();
+  // The portable launcher extracts program files to a temporary directory.
+  const userData = app.isPackaged ? app.getPath('userData') : undefined;
+  loadProjectEnv(userData);
   // A stable origin keeps desktop preferences and recovery drafts across restarts.
-  backend = await createApp({ port: configuredPort(), listenHost: '127.0.0.1', publicOrigin: '' });
+  backend = await createApp({
+    dataDir: userData && join(userData, '.data'),
+    port: configuredPort(),
+    listenHost: '127.0.0.1',
+    publicOrigin: '',
+  });
   const origin = new URL(backend.url).origin;
   mainWindow = new BrowserWindow({
     title,
