@@ -15,9 +15,10 @@ const CLAIM_STATUS = {
   unverified: { label: t('无依据'), tone: 'warn' },
   broken: { label: t('引用失效'), tone: 'bad' }
 };
-const ISSUE_CATEGORY = { 'project-rule': t('项目审稿规则'), placeholder: t('占位内容'), structure: t('结构'), table: t('表格'), citation: t('引用'), brief: t('简报'), evidence: t('依据'), consistency: t('一致性'), content: t('内容') };
+const ISSUE_CATEGORY = { 'project-rule': t('项目审稿规则'), 'project-source': t('项目资料'), placeholder: t('占位内容'), structure: t('结构'), table: t('表格'), citation: t('引用'), brief: t('简报'), evidence: t('依据'), consistency: t('一致性'), content: t('内容') };
 const CODE_STATUS = {
   current: { label: t('代码引用位置可核对'), tone: 'ok' },
+  moved: { label: t('代码内容一致，行号已移动'), tone: 'info' },
   changed: { label: t('代码已变更，段落待复核'), tone: 'warn' },
   ambiguous: { label: t('存在多份同名代码'), tone: 'bad' },
   missing: { label: t('代码文件或行号无法核对'), tone: 'bad' },
@@ -62,7 +63,7 @@ function refreshIndicators() {
   const percent = briefPercent(current.brief);
   setBadge('brief-state', current.brief ? `${percent}%` : t('未填'), current.brief ? (percent >= 70 ? 'ok' : 'warn') : 'warn');
   const ledger = current.evidence;
-  const codeNeedsReview = ledger?.code?.rows.some(row => row.status !== 'current');
+  const codeNeedsReview = ledger?.code?.rows.some(row => !['current', 'moved'].includes(row.status));
   setBadge('evidence-state', isStale(ledger) ? t('过期') : ledger ? `${ledger.summary.total + (ledger.code?.rows.length || 0)}` : '', isStale(ledger) ? 'stale' : ledger?.summary.broken ? 'bad' : codeNeedsReview ? 'warn' : 'ok');
   const report = current.delivery;
   setBadge('delivery-state', isStale(report) ? t('过期') : report ? ({ ready: t('通过'), review: t('待确认'), blocked: t('需处理') })[report.grade] : '', isStale(report) ? 'stale' : report?.grade === 'blocked' ? 'bad' : report?.grade === 'review' ? 'warn' : 'ok');
@@ -157,7 +158,8 @@ function renderCodeEvidence(ledger) {
       const status = CODE_STATUS[row.status];
       const confirm = ['changed', 'unconfirmed'].includes(row.status);
       return uiHtml`<article class="claim-row"><div class="claim-head"><span class="status-pill" data-tone="${status.tone}">${e(status.label)}</span><span>${e(row.key)}</span></div><p class="claim-text">${e(row.text)}</p>
-        ${row.previous && row.status !== 'current' ? uiHtml`<div class="claim-source"><span>原代码片段</span></div><pre class="claim-quote">${e(row.previous)}</pre>` : ''}
+        ${row.relocated ? uiHtml`<p class="claim-note">${e(t`建议引用 ${row.name}#L${row.relocated.start}-L${row.relocated.end}`)}</p>` : ''}
+        ${row.previous && !['current', 'moved'].includes(row.status) ? uiHtml`<div class="claim-source"><span>原代码片段</span></div><pre class="claim-quote">${e(row.previous)}</pre>` : ''}
         ${row.current ? uiHtml`<div class="claim-source"><span>当前代码片段</span></div><pre class="claim-quote">${e(row.current)}</pre>` : ''}
         <div class="quality-toolbar"><button class="text-button claim-locate" data-locate-code="${index}" ${stale ? 'disabled' : ''}>${icon('search')}定位正文</button>${confirm ? uiHtml`<button class="secondary compact" data-confirm-code="${index}" ${stale ? 'disabled' : ''}>确认所有同位置引用</button>` : ''}</div></article>`;
     }).join('')}</div></section>`;
@@ -240,7 +242,8 @@ function issueHtml(issue, index) {
   const label = issue.change === 'new' ? t('本次新增') : issue.change === 'remaining' ? t('仍存在') : '';
   const status = issue.confirmed ? t('已确认') : t('待处理');
   const action = issue.confirmed ? t('重新打开') : t('标记已确认');
-  return uiHtml`<article class="issue-row" data-severity="${e(issue.severity)}"><div class="issue-head"><span class="severity-pill" data-tone="${issue.severity === 'blocker' ? 'bad' : issue.severity === 'warn' ? 'warn' : 'info'}">${e(issue.severityLabel)}</span><span class="issue-category">${e(ISSUE_CATEGORY[issue.category] || issue.category)}</span><span class="issue-category">${e(status)}${label ? ` · ${e(label)}` : ''}</span></div><h3>${e(issue.title)}</h3><p>${e(issue.detail)}</p><p class="issue-suggestion">建议：${e(issue.suggestion)}</p><div class="quality-toolbar">${canLocate ? uiHtml`<button class="text-button claim-locate" data-locate-issue="${index}">${icon('search')}定位正文</button>` : ''}<button class="secondary compact" data-confirm-issue="${index}" ${isStale(lastReport) ? 'disabled' : ''}>${e(action)}</button></div></article>`;
+  const mark = issue.category === 'project-source' ? '' : uiHtml`<button class="secondary compact" data-confirm-issue="${index}" ${isStale(lastReport) ? 'disabled' : ''}>${e(action)}</button>`;
+  return uiHtml`<article class="issue-row" data-severity="${e(issue.severity)}"><div class="issue-head"><span class="severity-pill" data-tone="${issue.severity === 'blocker' ? 'bad' : issue.severity === 'warn' ? 'warn' : 'info'}">${e(issue.severityLabel)}</span><span class="issue-category">${e(ISSUE_CATEGORY[issue.category] || issue.category)}</span><span class="issue-category">${e(status)}${label ? ` · ${e(label)}` : ''}</span></div><h3>${e(issue.title)}</h3><p>${e(issue.detail)}</p><p class="issue-suggestion">建议：${e(issue.suggestion)}</p><div class="quality-toolbar">${canLocate ? uiHtml`<button class="text-button claim-locate" data-locate-issue="${index}">${icon('search')}定位正文</button>` : ''}${mark}</div></article>`;
 }
 
 function renderDelivery() {

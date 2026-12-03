@@ -9,10 +9,11 @@ import { distillTemplate } from './lib/template-distill.mjs';
 import { buildEvidenceLedger } from './lib/evidence.mjs';
 import { captureCodeEvidence, checkCodeEvidence } from './lib/code-evidence.mjs';
 import { runDeliveryCheck, trackDeliveryIssues } from './lib/delivery-check.mjs';
-import { updateAnnotations } from './lib/annotations.mjs';
+import { refreshAnnotationReplies, updateAnnotations } from './lib/annotations.mjs';
 import { sectionMap, moveSection, removeSection, insertSection } from './lib/sections.mjs';
 import { normalizeTasks, normalizeLocks, nextQueued, resolveTaskSection, scopedDocument, chapterInstruction, applyChapterResult, applyWholeResult } from './lib/chapter-tasks.mjs';
 import { normalizeProject, addProjectSources, searchProject, mergeSources, PROJECT_LIMITS } from './lib/projects.mjs';
+import { projectFollowup, updateProject } from './lib/project-followup-http.mjs';
 import { addReviewRule } from './lib/project-review.mjs';
 import { runBatchAudit, BATCH_LIMIT } from './lib/batch-audit.mjs';
 import { validateRecipe, builtinRecipes, recipeFromTasks, tasksFromRecipe, RECIPE_LIMIT } from './lib/recipes.mjs';
@@ -66,7 +67,7 @@ function validateDocument(input, previous, { customTemplates = [] } = {}) {
   const tasks = Array.isArray(previous?.tasks) ? previous.tasks : [];
   const locks = previous?.locks && typeof previous.locks === 'object' ? previous.locks : {};
   const projectId = previous?.projectId || null;
-  const annotations = previous?.annotations || [];
+  const annotations = previous?.html === html ? previous?.annotations || [] : refreshAnnotationReplies(previous?.annotations || [], html);
   const codeEvidence = captureCodeEvidence(html, sources, previous?.codeEvidence);
   return trackAiEdit(previous, { id: previous?.id || crypto.randomUUID(), title, html, templateId, brief: brief || null, sources, history: history.slice(0, 20), revision: (previous?.revision || 0) + 1, createdAt: previous?.createdAt || new Date().toISOString(), updatedAt: new Date().toISOString(), evidence: previous?.evidence || null, delivery: previous?.delivery || null, annotations, tasks, locks, projectId, ...(codeEvidence.length ? { codeEvidence } : {}) }, input.aiCheckpoint);
 }
@@ -210,7 +211,7 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
       }
       if (accounts) {
         accounts.limit(`api:${session.user.id}`, 300, 60_000);
-        const expensive = req.method !== 'GET' && /\/api\/(generate|providers\/(test|models)|office\/(agent|call|extract|upload|docx-preview|convert-doc|selection(?:\/save)?|review\/apply))$/.test(path);
+        const expensive = req.method !== 'GET' && /\/api\/(generate|providers\/(test|models)|office\/(agent|call|extract|upload|docx-preview|convert-doc|selection(?:\/save)?|review\/apply)|projects\/project-[a-zA-Z0-9-]{1,40}\/decisions\/[a-zA-Z0-9-]{1,80}\/versions)$/.test(path);
         if (expensive) {
           accounts.limit(`work:${session.user.id}`, 30, 60_000);
           const userId = session.user.id, activeForUser = activeByUser.get(userId) || 0;
@@ -406,7 +407,7 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
           evidence = documentEvidence(document, mergeSources(document.sources, projectFor(document)));
           document.evidence = { ...evidence, forRevision: document.revision };
           if (action === 'delivery-check') {
-            const result = runDeliveryCheck({ document: withProjectSources(document), ledger: evidence });
+            const result = runDeliveryCheck({ document: withProjectSources(document), ledger: evidence, project: projectFor(document) });
             report = document.delivery = trackDeliveryIssues(result, document.delivery, document.revision);
           }
           revision = document.revision;
@@ -425,7 +426,7 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
           const document = documents.find(item => item.id === documentId);
           if (!document) throw new UserError('文档不存在。请刷新页面。', 404);
           if (input?.revision !== document.revision) throw new UserError('文档已更新。请等待保存后重新选取原文。', 409);
-          annotations = updateAnnotations(document.annotations || [], input, annotationId);
+          annotations = updateAnnotations(document.annotations || [], input, annotationId, document.html);
           document.annotations = annotations;
           document.updatedAt = new Date().toISOString();
           return documents;
@@ -447,6 +448,7 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
           }
           const issue = report.issues.find(item => item.id === issueId);
           if (!issue) throw new UserError('没有找到这条检查问题。', 404);
+          if (issue.category === 'project-source') throw new UserError('请在项目资料的变更影响报告确认处理。', 409);
           issue.confirmed = input.confirmed;
           return documents;
         });
@@ -596,7 +598,7 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
             const check = taskActivity(activity, task.kind === 'check' ? '运行交付检查' : '核对正文依据');
             const scoped = withProjectSources(document);
             ledger = documentEvidence(document, scoped.sources);
-            if (task.kind === 'check') report = runDeliveryCheck({ document: scoped, ledger });
+            if (task.kind === 'check') report = runDeliveryCheck({ document: scoped, ledger, project: projectFor(document) });
             message = task.kind === 'check' ? `体检完成：${report.grade}` : `核出 ${ledger.summary.total} 条关键说法`;
             check(report?.grade === 'blocked' || report?.grade === 'review' ? 'attention' : 'done');
           } else throw new UserError('不支持的任务类型。');
@@ -639,66 +641,62 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
       // —— 项目知识空间 ——
       if (req.method === 'POST' && path === '/api/projects') {
         const input = await readJson(req, 20_000);
-        const projects = store.state.projects || [];
-        if (projects.length >= PROJECT_LIMITS.projects) throw new UserError(`最多保存 ${PROJECT_LIMITS.projects} 个项目。`);
-        if (projects.some(item => item.name === String(input.name || '').trim())) throw new UserError('已有同名项目，请换一个名称。', 409);
         let project;
         try { project = normalizeProject(input); } catch (error) { throw new UserError(error.message); }
-        store.state.projects = [...projects, project];
-        await store.persist();
-        return send(201, { project, projects: store.state.projects });
+        const projects = await store.updateProjects(current => {
+          if (current.length >= PROJECT_LIMITS.projects) throw new UserError(`最多保存 ${PROJECT_LIMITS.projects} 个项目。`);
+          if (current.some(item => item.name === project.name)) throw new UserError('已有同名项目，请换一个名称。', 409);
+          return [...current, project];
+        });
+        return send(201, { project, projects });
       }
       const projectMatch = /^\/api\/projects\/(project-[a-zA-Z0-9-]{1,40})(\/.*)?$/.exec(path);
       if (projectMatch) {
         const rest = projectMatch[2] || '';
-        const inputLimit = rest === '/sources' ? 2_000_000 : !rest ? 20_000 : 4000;
+        const inputLimit = rest === '/sources' ? 2_000_000 : !rest || rest === '/material-requests' ? 20_000 : 4000;
         const input = ['POST', 'PATCH'].includes(req.method) ? await readJson(req, inputLimit) : {};
         const project = (store.state.projects || []).find(item => item.id === projectMatch[1]);
         if (!project) throw new UserError('项目不存在，可能已被删除。', 404);
+        const followup = await projectFollowup({ store, office, project, rest, input, method: req.method, signal: requestAbort.signal,
+          validateDocument: (value, before) => validateDocument(value, before, { customTemplates: store.state.customTemplates || [] }) });
+        if (followup) return send(200, followup);
         const ruleRoute = /^\/review-rules(?:\/([a-zA-Z0-9-]{1,80}))?$/.exec(rest);
         if (ruleRoute) {
           const ruleId = ruleRoute[1];
           if (req.method === 'GET' && !ruleId) return send(200, { rules: project.reviewRules || [] });
           if ((req.method === 'POST' && !ruleId) || (req.method === 'DELETE' && ruleId)) {
-            const rules = ruleId ? (project.reviewRules || []).filter(rule => rule.id !== ruleId)
-              : addReviewRule(project, store.state.documents.find(item => item.id === input.documentId), input.annotationId, input.kind);
-            const updated = { ...project, reviewRules: rules, updatedAt: new Date().toISOString() };
-            store.state.projects = store.state.projects.map(item => item.id === project.id ? updated : item);
-            try { await store.persist(); }
-            catch (error) {
-              store.state.projects = store.state.projects.map(item => item === updated ? project : item);
-              throw error;
-            }
-            return send(200, { rules });
+            const updated = await updateProject(store, project.id, current => ({ ...current,
+              reviewRules: ruleId ? (current.reviewRules || []).filter(rule => rule.id !== ruleId)
+                : addReviewRule(current, store.state.documents.find(item => item.id === input.documentId), input.annotationId, input.kind)
+            }));
+            return send(200, { rules: updated.reviewRules });
           }
         }
         if (req.method === 'PATCH' && !rest) {
-          const next = { ...project, name: string(input.name ?? project.name, PROJECT_LIMITS.name, '项目名称').trim() || project.name, description: string(input.description ?? project.description ?? '', PROJECT_LIMITS.description, '项目说明').trim(), updatedAt: new Date().toISOString() };
-          store.state.projects = store.state.projects.map(item => item.id === project.id ? next : item);
-          await store.persist();
+          const next = await updateProject(store, project.id, current => ({ ...current, name: string(input.name ?? current.name, PROJECT_LIMITS.name, '项目名称').trim() || current.name, description: string(input.description ?? current.description ?? '', PROJECT_LIMITS.description, '项目说明').trim() }));
           return send(200, { project: next });
         }
         if (req.method === 'DELETE' && !rest) {
-          store.state.projects = store.state.projects.filter(item => item.id !== project.id);
           // 解绑文档但保留正文与资料，删项目不应该连带删内容。
-          await store.updateDocuments(documents => documents.map(document => document.projectId === project.id ? { ...document, projectId: null, delivery: null } : document));
+          await store.updateDocuments(documents => documents.map(document => document.projectId === project.id ? { ...document, projectId: null, delivery: null } : document), projects => projects.filter(item => item.id !== project.id));
           return send(200, { ok: true, projects: store.state.projects });
         }
         if (req.method === 'POST' && rest === '/sources') {
           const sources = Array.isArray(input.sources) ? input.sources : [input];
           if (!sources.length || sources.length > 10) throw new UserError('一次最多添加 10 份资料。');
           let next;
-          try { next = addProjectSources(project, sources); } catch (error) { throw new UserError(error.message, error.message.includes('最多') || error.message.includes('不能超过') ? 409 : 400); }
-          store.state.projects = store.state.projects.map(item => item.id === project.id ? next : item);
-          await store.persist();
+          next = await updateProject(store, project.id, current => {
+            try { return addProjectSources(current, sources); }
+            catch (error) { throw new UserError(error.message, error.message.includes('最多') || error.message.includes('不能超过') ? 409 : 400); }
+          });
           return send(201, { project: next });
         }
         if (req.method === 'DELETE' && /^\/sources\/[a-zA-Z0-9-]{1,80}$/.test(rest)) {
           const sourceId = rest.split('/').pop();
-          if (!(project.sources || []).some(item => item.id === sourceId)) throw new UserError('这份资料已不存在。', 404);
-          const next = { ...project, sources: project.sources.filter(item => item.id !== sourceId), updatedAt: new Date().toISOString() };
-          store.state.projects = store.state.projects.map(item => item.id === project.id ? next : item);
-          await store.persist();
+          const next = await updateProject(store, project.id, current => {
+            if (!current.sources?.some(item => item.id === sourceId)) throw new UserError('这份资料已不存在。', 404);
+            return { ...current, sources: current.sources.filter(item => item.id !== sourceId) };
+          });
           return send(200, { project: next });
         }
         if (req.method === 'POST' && rest === '/search') {
@@ -711,9 +709,9 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
       if (req.method === 'POST' && bindMatch) {
         const input = await readJson(req, 4000);
         const projectId = input.projectId || null;
-        if (projectId && !(store.state.projects || []).some(item => item.id === projectId)) throw new UserError('项目不存在。', 404);
         let document;
         await store.updateDocuments(documents => {
+          if (projectId && !(store.state.projects || []).some(item => item.id === projectId)) throw new UserError('项目不存在。', 404);
           const current = documents.find(item => item.id === bindMatch[1]);
           if (!current) throw new UserError('文档不存在。请刷新页面。', 404);
           if (current.projectId !== projectId) current.delivery = null;

@@ -1,21 +1,7 @@
 import { escapeHtml as e } from './editor.js';
 import { t, uiHtml } from './i18n.js';
-
-export function findAnnotationOffset(text, { quote, prefix, suffix }) {
-  if (!quote) return -1;
-  const first = text.indexOf(quote);
-  if (first < 0 || text.indexOf(quote, first + 1) < 0) return first;
-  if (!prefix && !suffix) return -1;
-  let match = -1;
-  for (let offset = first; offset >= 0; offset = text.indexOf(quote, offset + 1)) {
-    const end = offset + quote.length;
-    if ((prefix && text.slice(Math.max(0, offset - prefix.length), offset) !== prefix)
-        || (suffix && text.slice(end, end + suffix.length) !== suffix)) continue;
-    if (match >= 0) return -1;
-    match = offset;
-  }
-  return match;
-}
+import { findAnnotationOffset } from './annotation-anchor.js';
+export { findAnnotationOffset } from './annotation-anchor.js';
 
 function selectedAnchor(editor) {
   const selection = window.getSelection();
@@ -63,18 +49,39 @@ export function initAnnotations({ state, api, flushSave, toast, showModal, revea
   function render() {
     const items = state.doc?.annotations || [];
     $('project-review-rules').hidden = !state.doc?.projectId;
+    $('copy-review-replies').hidden = !items.some(item => item.reply);
     list.innerHTML = items.length
-      ? items.map(item => uiHtml`<article class="claim-row"><div class="claim-head"><span class="status-pill">${e(item.resolved ? t('已解决') : t('待处理'))}</span></div>
+      ? items.map(item => uiHtml`<article class="claim-row"><div class="claim-head"><span class="status-pill">${e(item.reply?.needsReview ? t('答复待复核') : item.resolved ? t('已解决') : t('待处理'))}</span></div>
         <blockquote class="claim-quote">${e(item.anchor.quote)}</blockquote>
         <p class="annotation-note">${e(item.note)}</p>
+        ${item.reply ? uiHtml`<div class="claim-source"><span>答复对应的改稿</span></div><blockquote class="claim-quote">${e(item.reply.anchor.quote)}</blockquote><p>${e(item.reply.explanation)}</p>${item.reply.basis ? uiHtml`<p>${e(item.reply.basis)}</p>` : ''}` : ''}
         <div class="annotation-actions">
           <button class="text-button" data-annotation="locate" data-id="${e(item.id)}">定位正文</button>
+          <button class="text-button" data-annotation="reply" data-id="${e(item.id)}">记录审稿答复</button>
           ${state.doc?.projectId ? uiHtml`<button class="text-button" data-annotation="rule" data-id="${e(item.id)}">保存为项目检查项</button>` : ''}
           <button class="text-button" data-annotation="reanchor" data-id="${e(item.id)}">改用当前选区</button>
-          <button class="secondary compact" data-annotation="status" data-id="${e(item.id)}">${e(item.resolved ? t('重新打开') : t('标记已解决'))}</button>
+          ${item.reply?.needsReview ? '' : uiHtml`<button class="secondary compact" data-annotation="status" data-id="${e(item.id)}">${e(item.resolved ? t('重新打开') : t('标记已解决'))}</button>`}
         </div>
       </article>`).join('')
       : uiHtml('<p class="quality-empty">选中正文里的文字，然后点击「添加批注」。</p>');
+  }
+
+  function replyDialog(current, item) {
+    const anchor = selectedAnchor(editor);
+    if (!anchor) throw new Error(t('请先选中修改后的正文，再记录审稿答复。'));
+    showModal('', uiHtml`<h2>记录审稿答复</h2><p>${e(item.note)}</p><blockquote class="claim-quote">${e(anchor.quote)}</blockquote>
+      <label class="modal-label">处理说明<textarea id="reply-explanation" rows="3" maxlength="1000">${e(item.reply?.explanation || '')}</textarea></label>
+      <label class="modal-label">引用依据（可选）<input id="reply-basis" maxlength="500" value="${e(item.reply?.basis || '')}" placeholder="文件及页码、单元格或批复编号"></label>
+      <div class="modal-choice"><button class="primary" id="reply-save">保存答复</button></div>`);
+    $('reply-explanation').focus();
+    $('reply-save').onclick = async event => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        if (await save(current, `/${item.id}`, 'PATCH', { reply: { anchor, explanation: $('reply-explanation').value, basis: $('reply-basis').value } })) $('modal').close();
+      } catch (error) { toast(error.message, true); }
+      finally { button.disabled = false; }
+    };
   }
 
   function close() {
@@ -182,8 +189,18 @@ export function initAnnotations({ state, api, flushSave, toast, showModal, revea
   $('annotation-close').onclick = () => { close(); $('annotations-button').focus(); };
   $('add-annotation').onmousedown = event => event.preventDefault();
   $('add-annotation').onclick = () => { try { add(); } catch (error) { toast(error.message, true); } };
+  $('copy-review-replies').onclick = async () => {
+    try {
+      const replies = (state.doc?.annotations || []).filter(item => item.reply).map(({ note, reply, resolved }, index) =>
+        [`${index + 1}. ${note}`, `${t('修改前')}：${reply.originalQuote}`, `${t('修改后')}：${reply.anchor.quote}`,
+          `${t('处理说明')}：${reply.explanation}`, reply.basis ? `${t('引用依据')}：${reply.basis}` : '',
+          t(reply.needsReview ? '答复待复核' : resolved ? '已解决' : '待处理')].filter(Boolean).join('\n'));
+      await navigator.clipboard.writeText(replies.join('\n\n'));
+      toast(t('审稿答复已复制'));
+    } catch (error) { toast(error.message, true); }
+  };
   list.addEventListener('mousedown', event => {
-    if (event.target.closest('[data-annotation="reanchor"]')) event.preventDefault();
+    if (event.target.closest('[data-annotation="reanchor"], [data-annotation="reply"]')) event.preventDefault();
   });
   list.addEventListener('click', async event => {
     const button = event.target.closest('[data-annotation]');
@@ -193,9 +210,11 @@ export function initAnnotations({ state, api, flushSave, toast, showModal, revea
     const action = button.dataset.annotation;
     try {
       if (action === 'rule') { ruleDialog(current, item); return; }
+      if (action === 'reply') { replyDialog(current, item); return; }
       if (action === 'locate') {
-        const offset = findAnnotationOffset(editor.textContent, item.anchor);
-        const range = offset < 0 ? null : rangeAt(editor, offset, item.anchor.quote.length);
+        const anchor = item.reply && !item.reply.needsReview ? item.reply.anchor : item.anchor;
+        const offset = findAnnotationOffset(editor.textContent, anchor);
+        const range = offset < 0 ? null : rangeAt(editor, offset, anchor.quote.length);
         if (!range) throw new Error(t('原文已变化或有多处匹配。请选中正确文字后点击「改用当前选区」。'));
         if (narrow()) close();
         editor.focus({ preventScroll: true });

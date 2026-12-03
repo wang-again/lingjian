@@ -1,6 +1,7 @@
 import { language, t, uiHtml } from './i18n.js';
 import { escapeHtml as e } from './editor.js';
 import { createActivityTimeline, responseEvents } from './task-activity.js';
+import { decisionsDue, followupHtml, openFollowup } from './project-followup.js';
 
 // 写作工作台：章节结构、任务队列、项目资料、批量审计与任务配方。
 // 这里只做呈现与编排；章节解析、任务执行、审计结论都在服务端完成，前端不重复判断。
@@ -56,6 +57,11 @@ function refreshBadge() {
   if (counts.running) setBadge('studio-state', t('运行中'), 'warn');
   else if (counts.queued) setBadge('studio-state', `${counts.queued}`, 'warn');
   else setBadge('studio-state', '');
+  const project = app?.state.projects?.find(item => item.id === doc()?.projectId);
+  const button = $('project-decisions-button');
+  if (button) button.hidden = !project?.decisions?.length;
+  const due = decisionsDue(project);
+  setBadge('project-decisions-state', due ? t`${due} 条待复核` : '', due ? 'warn' : '');
 }
 
 function reset() {
@@ -241,6 +247,7 @@ function renderProjects() {
           ${boundId === selected.id ? uiHtml('<button class="text-button" id="project-unbind">解除绑定</button>') : ''}
           <button class="text-button" id="project-delete" data-project-id="${e(selected.id)}">删除项目</button>
         </div></div>
+        ${followupHtml(selected)}
         <div class="source-list">${sources || uiHtml('<p class="quality-note">这个项目还没有资料。资料会同时参与写作与依据核验。</p>')}</div>
         <div class="studio-form">
           <label class="studio-field">资料名称<input id="project-source-name" maxlength="120" placeholder="例如：经营数据.md"></label>
@@ -599,6 +606,11 @@ async function deleteRecipe(recipeId) {
 function bind() {
   $('studio-button').onclick = () => open('chapters').catch(error => app.toast(error.message, true));
   $('studio-close').onclick = reset;
+  $('project-decisions-button').onclick = () => {
+    selectedProjectId = doc()?.projectId;
+    $('document-menu').open = false;
+    open('projects');
+  };
   $('studio-refresh').onclick = () => reload();
   $('studio-tabs').addEventListener('click', event => {
     const button = event.target.closest('[data-studio-tab]');
@@ -684,6 +696,19 @@ function bind() {
     // 项目
     const projectButton = event.target.closest('[data-project]');
     if (projectButton) { selectedProjectId = projectButton.dataset.project; projectMatches = null; render(); return; }
+    const followupButton = event.target.closest('[data-followup]');
+    if (followupButton) {
+      const project = projects.find(item => item.id === selectedProjectId);
+      if (!project) return;
+      followupButton.disabled = true;
+      openFollowup(app, project, followupButton, updated => {
+        projects = projects.map(item => item.id === project.id ? updated : item);
+        app.state.projects = projects;
+        if (tab === 'projects') render();
+        refreshBadge();
+      }).catch(error => app.toast(error.message, true)).finally(() => { followupButton.disabled = false; });
+      return;
+    }
     if (event.target.closest('#project-create')) { addProject(); return; }
     if (event.target.closest('#project-source-add')) { addProjectSources(); return; }
     if (event.target.closest('#project-search-run')) { searchProject(); return; }

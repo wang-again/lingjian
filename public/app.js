@@ -171,7 +171,7 @@ function applyDocument(updated) {
   Object.assign(current, {
     title: updated.title, html: updated.html, templateId: updated.templateId, brief: updated.brief,
     sources: updated.sources, history: updated.history, revision: updated.revision, updatedAt: updated.updatedAt,
-    evidence: updated.evidence, delivery: updated.delivery, annotations: updated.annotations, tasks: updated.tasks, locks: updated.locks, projectId: updated.projectId
+    evidence: updated.evidence, delivery: updated.delivery, annotations: updated.annotations, tasks: updated.tasks, locks: updated.locks, projectId: updated.projectId, codeEvidence: updated.codeEvidence
   });
   current._dirty = false;
   $('document-title').value = current.title;
@@ -225,6 +225,8 @@ function saveCurrent(snapshot = null, aiEdit = null) {
       const result = await putDocument(doc, owner, body);
       doc.revision = result.document.revision; doc.history = result.document.history; doc.updatedAt = result.document.updatedAt; doc.aiEdit = result.document.aiEdit;
       doc.codeEvidence = result.document.codeEvidence;
+      doc.annotations = result.document.annotations;
+      if (state.doc === doc) annotationUI?.refresh();
       if (edit && doc._pendingAiEdit?.id === edit.id && doc._pendingAiEdit.status === edit.status) delete doc._pendingAiEdit;
       if (!doc._dirty) recovery.acknowledge(owner, doc);
       else rememberDraft(doc, owner);
@@ -254,6 +256,32 @@ async function selectDocument(id) {
   state.doc = doc; try { localStorage.setItem(`lingjian.currentDocument.${state.user?.id || 'local'}`, id); } catch {}
   setView('documents'); renderCurrent(); saveNotice(); $('paper-scroll').scrollTop = 0;
 }
+async function openProjectPassage({ documentId, quote }) {
+  if (!state.documents.some(doc => doc.id === documentId)) throw new Error(t('文档列表已变化，请刷新后再定位。'));
+  await selectDocument(documentId);
+  if (state.doc?.id !== documentId || state.busy) return;
+  const normalize = value => value.normalize('NFKC').replace(/\s+/g, '');
+  const expected = normalize(quote);
+  const matches = [...$('editor').querySelectorAll('p,li,blockquote,tr,div')].filter(node => normalize(node.textContent).includes(expected));
+  const leaves = matches.filter(node => !matches.some(other => other !== node && node.contains(other)));
+  if (leaves.length !== 1) throw new Error(t('正文已变化或有多处匹配，请重新检查后定位。'));
+  const [node] = leaves;
+  node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  node.classList.add('claim-highlight');
+  setTimeout(() => node.classList.remove('claim-highlight'), 2400);
+}
+
+function applyProjectDocuments(documents) {
+  for (const updated of documents) {
+    const doc = state.documents.find(item => item.id === updated.id);
+    if (!doc || doc._dirty || doc.revision >= updated.revision) continue;
+    if (doc === state.doc) applyDocument(updated);
+    else Object.assign(doc, updated);
+  }
+  backupUI?.updateCount();
+  renderDocuments();
+}
+
 async function createDocument(title, template = null, html = '') {
   if (state.busy) throw new Error(t('请先停止当前生成任务，再新建文档。'));
   await flushSave();
@@ -1137,7 +1165,8 @@ async function openWorkspace(data) {
     adminUI = initAdmin({ api, toast, getUser: () => state.user });
     bindEvents();
     qualityUI = initQuality({ api, state, toast, showModal, flushSave, renderTemplates });
-    studioUI = initStudio({ api, state, toast, showModal, flushSave, applyDocument, selectDocument, renderDocuments, getOwner: recoveryOwner });
+    studioUI = initStudio({ api, state, toast, showModal, flushSave, applyDocument, selectDocument, renderDocuments, getOwner: recoveryOwner,
+      uploadFile: file => officeUI.uploadFile(file), openPassage: openProjectPassage, updateDocuments: applyProjectDocuments });
     annotationUI = initAnnotations({
       api, state, toast, showModal, flushSave, narrow: () => narrowWorkspace.matches,
       revealEditor: () => {

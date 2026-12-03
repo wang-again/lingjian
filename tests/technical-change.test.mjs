@@ -8,6 +8,21 @@ import { createTestApp, listenHttp } from './fixtures/http.mjs';
 import { markdownToHtml } from '../lib/markdown.mjs';
 import { editorMarkdown } from '../public/editor.js';
 import { documentBackup } from '../public/backup-ui.js';
+import { captureCodeEvidence, checkCodeEvidence } from '../lib/code-evidence.mjs';
+
+test('代码行移动重新定位，实际改动或多处重合仍待人工核对', () => {
+  const html = '<p>返回导出文件。[代码：export.mjs#L2-L3]</p>';
+  const source = { name: 'export.mjs', text: 'function send() {\n  const result = exportFile();\n  return result;\n}' };
+  const baseline = captureCodeEvidence(html, [source]);
+  const newer = { ...source, text: '// A comment\n' + source.text };
+  const [moved] = checkCodeEvidence(html, [newer], baseline).rows;
+  assert.equal(moved.status, 'moved');
+  assert.deepEqual(moved.relocated, { start: 3, end: 4 });
+  const changed = { ...newer, text: newer.text.replace('exportFile()', 'enqueue()') };
+  assert.equal(checkCodeEvidence(html, [changed], baseline).rows[0].status, 'changed');
+  const duplicated = { ...newer, text: newer.text + '\n  const result = exportFile();\n  return result;' };
+  assert.equal(checkCodeEvidence(html, [duplicated], baseline).rows[0].status, 'changed');
+});
 
 test('系统改造方案从代码起草、核对行号、导出并复核新版代码', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'lingjian-technical-'));

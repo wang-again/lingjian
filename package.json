@@ -1,6 +1,6 @@
 {
   "name": "lingjian-document-studio",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "main": "desktop/main.mjs",
   "description": "灵笺：支持自配 API 的本地 AI 文档工作台",

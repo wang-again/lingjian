@@ -298,5 +298,5 @@ export function initOffice({api,toast,showModal,createDocument,addSource,getCont
   document.querySelectorAll('[data-office-prompt]').forEach(button=>{button.onclick=()=>{$('office-agent-prompt').value=button.dataset.officePrompt;$('office-agent-prompt').focus();};});
   $('office-agent-run').onclick=()=>runAgent();$('office-review-run').onclick=()=>runAgent('review');$('office-consistency-run').onclick=()=>runAgent('consistency');$('office-compare-run').onclick=()=>runAgent('comparison');$('office-agent-stop').onclick=()=>agentController?.abort();
   window.addEventListener('beforeunload',event=>{if(busy){event.preventDefault();event.returnValue='';}});
-  return{show,uploadAndExtract,get busy(){return busy;},selectTemplate(result){files=result.files;selected=new Set([result.file.id]);renderFiles();const prompt=$('office-agent-prompt');prompt.value=result.prompt;prompt.focus();const start=result.prompt.indexOf('（请在这里填写）');if(start>=0)prompt.setSelectionRange(start,start+'（请在这里填写）'.length);}};
+  return{show,uploadFile,uploadAndExtract,get busy(){return busy;},selectTemplate(result){files=result.files;selected=new Set([result.file.id]);renderFiles();const prompt=$('office-agent-prompt');prompt.value=result.prompt;prompt.focus();const start=result.prompt.indexOf('（请在这里填写）');if(start>=0)prompt.setSelectionRange(start,start+'（请在这里填写）'.length);}};
 }
