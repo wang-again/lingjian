@@ -15,6 +15,25 @@ async function fixture(t) {
     return {status:response.status,...await response.json()};
   },boot:async()=>await(await fetch(app.url+'/api/bootstrap')).json()};
 }
+test('review progress survives legacy saves and follows the accepted edit through undo',async t=>{
+  const f=await fixture(t);
+  const change={before:'旧',after:'新',reason:'用词',status:'',chapter:'正文',anchor:{prefix:'',suffix:''}};
+  const report={summary:'一处建议',changes:[change]};
+  const first=await f.call({...f.original,html:'<p>旧</p>',review:report});
+  assert.equal(first.status,200);
+  const legacy=await f.call({revision:first.document.revision,title:'改标题',html:'<p>旧</p>',sources:[]});
+  assert.equal(legacy.document.review.changes[0].status,'');
+  const accepted={...report,changes:[{...change,status:'applied',editId:'proposal-one'}]};
+  const saved=await f.call({...legacy.document,html:'<p>新</p>',review:accepted,aiCheckpoint:{id:'proposal-one',status:'complete'}});
+  assert.equal(saved.status,200);
+  assert.deepEqual((await f.boot()).documents[0].review,accepted);
+  const undone=await f.call({revision:saved.document.revision,undoAiEdit:'proposal-one'});
+  assert.equal(undone.document.html,'<p>旧</p>');
+  assert.equal(undone.document.review.changes[0].status,'');
+  const malformed=await f.call({...undone.document,review:{summary:'坏记录',changes:[{...change,status:'x'}]}});
+  assert.equal(malformed.status,400);
+});
+
 test('streaming checkpoints keep one original snapshot; stop, reload and undo restore exactly',async t=>{
   const f=await fixture(t),original=f.original;
   let doc=original;

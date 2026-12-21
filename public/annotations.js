@@ -19,7 +19,7 @@ function selectedAnchor(editor) {
   return { quote, prefix: source.slice(Math.max(0, offset - 32), offset), suffix: source.slice(offset + quote.length, offset + quote.length + 32) };
 }
 
-function rangeAt(editor, offset, length) {
+export function rangeAt(editor, offset, length) {
   const nodes = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
   const range = document.createRange();
   let startSet = false;
@@ -107,6 +107,7 @@ export function initAnnotations({ state, api, flushSave, toast, showModal, revea
         method, body: { ...body, revision: current.revision }
       });
       current.annotations = result.annotations;
+      current.delivery = null;
       if (state.doc === current) render();
       return true;
     } finally {

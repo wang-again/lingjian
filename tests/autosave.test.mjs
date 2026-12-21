@@ -16,7 +16,11 @@ function browser({ storageUnavailable = false } = {}) {
     createRecoveryStore: () => drafts,
     sameDraftContent,
     language, t, uiHtml,
-    document: { getElementById: id => { if (!nodes.has(id)) nodes.set(id, { textContent: '', hidden: true, close() {}, reset() {} }); return nodes.get(id); } },
+    localStorage: storage,
+    document: { getElementById: id => {
+      if (!nodes.has(id)) nodes.set(id, { textContent: '', hidden: true, close() {}, reset() {}, scrollTo() {}, querySelector: () => null });
+      return nodes.get(id);
+    } },
     window: { addEventListener(name, handler) { (events[name] ||= []).push(handler); } },
     clearTimeout, structuredClone,
     fetch(path, options) {
@@ -32,12 +36,14 @@ function browser({ storageUnavailable = false } = {}) {
   });
   vm.runInContext(source + `
     refreshAiControls = () => {}; renderDocuments = () => {}; renderCurrent = () => {};
-    globalThis.app = { state, saveCurrent, refreshDocuments };
+    globalThis.app = { state, saveCurrent, refreshDocuments, restoreDocumentTabs, selectDocument, closeDocumentTab,
+      get documentTabs() { return documentTabs; } };
   `, context);
   const { state, saveCurrent } = context.app;
   const doc = { id: 'one', title: '标题', html: '<p>原文</p>', sources: [], revision: 1, _dirty: true };
   state.doc = doc; state.documents = [doc];
-  return { ...context.app, doc, requests, status, drafts,
+  return { ...context.app, doc, requests, status, drafts, storage,
+    get documentTabs() { return context.app.documentTabs; },
     closingIsBlocked() {
       const event = { prevented: false, preventDefault() { this.prevented = true; } };
       for (const handler of events.beforeunload) handler(event);
@@ -74,6 +80,40 @@ test('保存失败保留未保存提醒，重试成功后解除', async () => {
   assert.equal(b.closingIsBlocked(), true);
   b.requests[1].complete(2); await retry;
   assert.equal(b.closingIsBlocked(), false);
+});
+
+test('按账号恢复标签，忽略失效文档并保留全部关闭状态', () => {
+  const b = browser();
+  b.state.documents.push({ id: 'two' });
+  b.storage.setItem('lingjian.currentDocument.local', 'two');
+  b.restoreDocumentTabs();
+  assert.equal(b.state.doc.id, 'two');
+  b.storage.setItem('lingjian.documentTabs.alice', JSON.stringify({ ids: ['two', 'missing', 'two', 'one'], active: 'one' }));
+  b.storage.setItem('lingjian.documentTabs.bob', JSON.stringify({ ids: [], active: null }));
+  b.state.user = { id: 'alice' };
+  b.restoreDocumentTabs();
+  assert.deepEqual([...b.documentTabs], ['two', 'one']);
+  assert.equal(b.state.doc.id, 'one');
+  b.state.user = { id: 'bob' };
+  b.restoreDocumentTabs();
+  assert.equal(b.documentTabs.length, 0);
+  assert.equal(b.state.doc, null);
+});
+
+test('当前文档保存失败时切换和关闭标签均保留草稿及标签', async () => {
+  const b = browser();
+  b.state.documents.push({ id: 'two' });
+  b.storage.setItem('lingjian.documentTabs.local', JSON.stringify({ ids: ['one', 'two'], active: 'one' }));
+  b.restoreDocumentTabs();
+  for (const action of [() => b.selectDocument('two'), () => b.closeDocumentTab('one')]) {
+    const failure = assert.rejects(action(), /文档版本发生变化/);
+    await new Promise(resolve => setImmediate(resolve));
+    b.requests.at(-1).conflict();
+    await failure;
+    assert.deepEqual([...b.documentTabs], ['one', 'two']);
+    assert.equal(b.state.doc, b.doc);
+    assert.equal(b.drafts.list('local')[0].document.html, b.doc.html);
+  }
 });
 
 test('会话过期清空工作区前保留原账号草稿，重新登录可恢复且不包含令牌', async () => {

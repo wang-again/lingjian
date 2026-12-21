@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 // 不 import 项目模块：被检查文件本身可能有语法错误，脚本必须先能独立运行。
 const projectRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 
-const directories = ['desktop', 'lib', 'public', 'tools', 'tests'];
+const directories = ['desktop', 'lib', 'public', 'tools', 'tests', 'tests/fixtures'];
 const files = ['server.mjs'];
 for (const directory of directories) {
   for (const name of await readdir(join(projectRoot, directory))) {

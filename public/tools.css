@@ -1,0 +1,37 @@
+@media screen {
+  .document-menu-list { max-height: min(75vh, 630px); overflow-y:auto; }
+  .outline-item [data-fold] { display:inline-block; width:24px; text-align:center; color:var(--accent); }
+  #editor-pages { overflow:auto; max-height:50vh; }
+  #editor-pages img { max-width:none; cursor:zoom-in; }
+  .toolbox { display:grid; gap:14px; min-width:0; overflow-wrap:anywhere; color:var(--ink); }
+  .toolbox h2,.toolbox h3,.toolbox p { margin:0; }
+  .toolbox h3 { font-size:16px; }
+  .toolbox small,.toolbox label,.tool-row small { color:var(--muted); font-size:14px; }
+  .toolbox :is(input:not([type=checkbox]),textarea,select), .doc-checks input:not([type=checkbox]), .review-controls select, .review-list textarea {
+    display:block; width:100%; min-width:0; padding:8px; border-radius:7px; margin-top:4px;
+    border:1px solid var(--line); background:var(--surface); color:var(--ink); font:inherit;
+  }
+  .tool-actions,.review-controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .tool-actions > *, .toolbox > * { min-width:0; max-width:100%; }
+  .tool-actions button,.review-controls button { font-size:14px; }
+  .tool-list { display:grid; gap:5px; max-height:38vh; overflow:auto; }
+  .tool-row { display:block; text-align:left; background:var(--surface); color:var(--ink); border:1px solid var(--line); padding:10px 12px; line-height:1.6; border-radius:8px; overflow-wrap:anywhere; min-width:0; }
+  button.tool-row:hover,.tool-row[aria-pressed=true] { border-color:var(--action); box-shadow:inset 3px 0 var(--action); }
+  .tool-row small { display:block; }
+  .toolbox [role=alert] { color:var(--error); }
+  .toolbox pre,.review-preview { white-space:pre-wrap; word-break:break-word; font:inherit; }
+  .toolbox summary { cursor:pointer; padding:6px 0; }
+  .toolbox img { width:100%; height:auto; }
+  .review-controls select { flex:1 1 110px; }
+  .review-controls input[type=checkbox], .toolbox input[type=checkbox], .review-list input[type=checkbox] { width:auto; accent-color:var(--action); }
+  .review-preview { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .review-preview > * { min-width:0; padding:6px; border-left:2px solid var(--line); }
+  .tool-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,155px),1fr)); gap:12px; }
+  .tool-grid > * { min-width:0; }
+  .tool-status { border-left:3px solid var(--action); padding:8px 12px; background:var(--surface); font-size:14px; }
+  .tool-status[data-grade=blocked] { border-color:var(--error); }
+}
+@media screen and (min-width: 1200px) {
+  .app-shell:not(.sidebar-collapsed).custom-width { grid-template-columns:var(--nav-width,248px) minmax(0,1fr); }
+  .custom-width .assistant-panel:not(.collapsed) { width:var(--ai-width,360px); }
+}

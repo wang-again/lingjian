@@ -41,7 +41,7 @@ const DECORATIVE = new Set(['.paper-end', '.collection-stamp span']);
 
 test('屏幕样式里不出现小于 13px 的正文或标签字号', () => {
   const offenders = [];
-  for (const file of ['styles.css', 'office.css', 'auth.css', 'admin.css', 'themes.css']) {
+  for (const file of ['styles.css', 'office.css', 'auth.css', 'admin.css', 'themes.css', 'workspace.css', 'tools.css']) {
     const src = screenOnly(read(file));
     for (const match of src.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
       const selector = match[1].trim().split('\n').pop().trim();

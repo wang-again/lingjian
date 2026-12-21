@@ -20,6 +20,8 @@ export function sanitizeHtml(html) {
       clean(node);
       if (!allowed.has(node.tagName)) node.replaceWith(...node.childNodes);
       else for (const attribute of [...node.attributes]) {
+        if (['P','DIV'].includes(node.tagName) && attribute.name==='align' && ['center','left','right'].includes(attribute.value)) continue;
+        if (['TD','TH'].includes(node.tagName) && attribute.name==='width' && /^(?:[3-9][0-9]|[1-9][0-9]{2})$/.test(attribute.value)) continue;
         if (['TD', 'TH'].includes(node.tagName) && ['colspan', 'rowspan'].includes(attribute.name) && /^\d{1,2}$/.test(attribute.value) && Number(attribute.value) > 0) continue;
         node.removeAttribute(attribute.name);
       }
@@ -89,6 +91,7 @@ export function editorBlocks(element, { withImages = false } = {}) {
   const blocks = [];
   const runsFor = node => inlineRuns(node, {}, withImages);
   const tableCell = cell => {
+    if (withImages && (cell.colSpan>1 || cell.hasAttribute('width'))) return {runs:runsFor(cell),span:cell.colSpan,width:Number(cell.getAttribute('width'))};
     if (!withImages || !cell.querySelector('img')) return cell.textContent;
     return { runs: runsFor(cell) };
   };
@@ -108,7 +111,7 @@ export function editorBlocks(element, { withImages = false } = {}) {
     if (/^H[1-4]$/.test(name)) { blocks.push({ type: 'heading', level: Number(name[1]) - (name === 'H1' ? 0 : 1), runs: runsFor(node) }); return; }
     if (name === 'BLOCKQUOTE') { blocks.push({ type: 'quote', runs: runsFor(node) }); return; }
     if (name === 'DIV' && [...node.children].some(child => ['DIV', 'P', 'H2', 'H3', 'UL', 'OL', 'TABLE'].includes(child.nodeName))) { [...node.childNodes].forEach(walk); return; }
-    blocks.push({ type: 'paragraph', runs: runsFor(node) });
+    blocks.push({ type: 'paragraph', runs: runsFor(node),...(node.align?{align:node.align}:{}) });
   }
   [...element.childNodes].forEach(walk);
   return blocks;

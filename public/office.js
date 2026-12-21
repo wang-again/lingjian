@@ -22,7 +22,7 @@ export function initOffice({api,toast,showModal,createDocument,addSource,getCont
     const result=await api('/api/office/upload',{method:'POST',body:{name:file.name,base64:btoa(binary)}});
     files=result.files; selected.add(result.file.id); renderFiles(); return result.file;
   }
-  async function uploadAndExtract(file) { const uploaded=await uploadFile(file); return {...await api('/api/office/extract',{method:'POST',body:{id:uploaded.id}}),name:file.name}; }
+  async function uploadAndExtract(file) { const uploaded=await uploadFile(file); return {...await api('/api/office/extract',{method:'POST',body:{id:uploaded.id}}),name:file.name,officeId:uploaded.id}; }
   function updateSelection() {
     $('office-selected').textContent=selected.size?t`已选择 ${selected.size} 个文件`:t('未选择文件 · 也可直接创建新文件');
     const onlyFile = selected.size === 1 && files.find(file => selected.has(file.id));
@@ -33,6 +33,7 @@ export function initOffice({api,toast,showModal,createDocument,addSource,getCont
     selected=new Set([...selected].filter(id=>files.some(file=>file.id===id)));
     const visibleFiles=files.filter(file=>!/[.]check_[a-f0-9]{8}[.]json$/i.test(file.id));
     $('office-file-count').textContent=visibleFiles.length;
+    $('office-files-panel').classList.toggle('empty-library', !visibleFiles.length);
     updateSelection();
     const query = $('file-name-filter').value.trim().toLowerCase();
     const matches = visibleFiles.filter(file => file.name.toLowerCase().includes(query));
@@ -284,7 +285,18 @@ export function initOffice({api,toast,showModal,createDocument,addSource,getCont
     catch(error){toast(error.message,true);}finally{$('office-search').disabled=false;}
   };
   $('office-search-query').onkeydown=event=>{if(event.key==='Enter')$('office-search').click();};
-  const uploadFiles=async list=>{if(!list.length)return;$('office-upload').disabled=true;try{for(const file of list)await uploadFile(file);toast(t`已上传 ${list.length} 个文件`);}catch(error){toast(error.message,true);}finally{$('office-upload').disabled=false;}};
+  const uploadFiles = async list => {
+    if (!list.length || $('office-upload').disabled) return;
+    $('office-dropzone').disabled = $('office-upload').disabled = true;
+    try {
+      for (const file of list) await uploadFile(file);
+      toast(t`已上传 ${list.length} 个文件`);
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      $('office-dropzone').disabled = $('office-upload').disabled = false;
+    }
+  };
   $('office-file-input').onchange=async event=>{await uploadFiles([...event.target.files]);event.target.value='';};
   $('office-dropzone').onclick=()=>$('office-file-input').click();
   $('file-name-filter').oninput=renderFiles;

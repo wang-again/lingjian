@@ -10,6 +10,8 @@ import { buildEvidenceLedger } from './lib/evidence.mjs';
 import { captureCodeEvidence, checkCodeEvidence } from './lib/code-evidence.mjs';
 import { runDeliveryCheck, trackDeliveryIssues } from './lib/delivery-check.mjs';
 import { refreshAnnotationReplies, updateAnnotations } from './lib/annotations.mjs';
+import { recordDecision, trimHistory } from './lib/decision-history.mjs';
+import { validateTests } from './public/clause-tests.js';
 import { sectionMap, moveSection, removeSection, insertSection } from './lib/sections.mjs';
 import { normalizeTasks, normalizeLocks, nextQueued, resolveTaskSection, scopedDocument, chapterInstruction, applyChapterResult, applyWholeResult } from './lib/chapter-tasks.mjs';
 import { normalizeProject, addProjectSources, searchProject, mergeSources, PROJECT_LIMITS } from './lib/projects.mjs';
@@ -19,6 +21,8 @@ import { runBatchAudit, BATCH_LIMIT } from './lib/batch-audit.mjs';
 import { validateRecipe, builtinRecipes, recipeFromTasks, tasksFromRecipe, RECIPE_LIMIT } from './lib/recipes.mjs';
 import { UserError, validateProvider, runModel, endpointFor, listProviderModels, connectionDiagnostic } from './lib/providers.mjs';
 import { providerPresets } from './lib/provider-presets.mjs';
+import {deliveryBundle} from './lib/delivery-bundle.mjs';
+import {previewDocx} from './lib/docx-preview.mjs';
 import { createDocx } from './lib/docx.mjs';
 import { runWritingTask } from './lib/writing.mjs';
 import { taskActivity } from './lib/task-activity.mjs';
@@ -33,6 +37,9 @@ import { backupLimit, createBackupManager } from './lib/backups.mjs';
 import { openEventStream } from './lib/sse.mjs';
 import { configuredPort, loadProjectEnv } from './lib/runtime.mjs';
 import { createAssetIndex, serveAsset } from './lib/static-assets.mjs';
+import {searchSources} from './lib/source-search.mjs';
+import {normalizeFacts} from './public/project-intelligence.js';
+import { reviewRecord, reconcileHistory, reviewArchives } from './public/review-record.js';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const maxBody = 3_000_000;
@@ -49,10 +56,21 @@ function documentEvidence(document, sources) {
   return code.rows.length ? { ...evidence, code } : evidence;
 }
 function validateDocument(input, previous, { customTemplates = [] } = {}) {
+  const clauseTests = input.clauseTests === undefined ? previous?.clauseTests || [] : validateTests(input.clauseTests);
+  if (!clauseTests) throw new UserError('条款案例格式无效或超过 30 条。');
+  let review = input.review === undefined ? previous?.review : reviewRecord(input.review);
+  if (input.review != null && !review) throw new UserError('全文修改清单格式无效。');
+  let reviewArchive;
+  try { reviewArchive = reviewArchives(input, previous); } catch (error) { throw new UserError(error.message); }
+  if (input.undoHistoryId || input.restoreHistoryId) review = reconcileHistory(previous, input);
   const title = string(input.title, 200, '标题').trim() || '未命名文档';
   const html = string(input.html, 1_000_000, '正文');
   if (!Array.isArray(input.sources) || input.sources.length > 20) throw new UserError('每篇文档最多添加 20 份参考资料。');
-  const sources = input.sources.map(source => ({ id: idValid(source.id) ? source.id : crypto.randomUUID(), name: string(source.name, 200, '资料名称'), text: string(source.text, 300_000, '资料内容'), enabled: source.enabled !== false }));
+  const sources = input.sources.map(source => ({ id: idValid(source.id) ? source.id : crypto.randomUUID(), name: string(source.name, 200, '资料名称'), text: string(source.text, 300_000, '资料内容'), enabled: source.enabled !== false,
+    ...(Number.isSafeInteger(source.version) && source.version>0 && source.version<=1000000 ? {version:source.version} : {}),
+    ...(typeof source.addedAt==='string' && Number.isFinite(Date.parse(source.addedAt)) ? {addedAt:new Date(source.addedAt).toISOString()} : {}),
+    ...(typeof source.officeId==='string' && /^[^\\/\u0000-\u001f]{1,240}\.(docx|pdf|xlsx|xlsm|pptx)$/i.test(source.officeId)?{officeId:source.officeId}:{}),
+    ...(typeof source.extractionNote==='string' && source.extractionNote ? {extractionNote:source.extractionNote.slice(0,500)} : {}) }));
   if (sources.reduce((sum, item) => sum + item.text.length, 0) > 500_000) throw new UserError('单篇文档参考资料总量不能超过 50 万字符。');
   // 简报可以留空；省略该字段时保留上一次的值，避免旧客户端保存时把简报清掉。
   const brief = input.brief === undefined ? previous?.brief ?? null : normalizeBrief(input.brief);
@@ -69,7 +87,9 @@ function validateDocument(input, previous, { customTemplates = [] } = {}) {
   const projectId = previous?.projectId || null;
   const annotations = previous?.html === html ? previous?.annotations || [] : refreshAnnotationReplies(previous?.annotations || [], html);
   const codeEvidence = captureCodeEvidence(html, sources, previous?.codeEvidence);
-  return trackAiEdit(previous, { id: previous?.id || crypto.randomUUID(), title, html, templateId, brief: brief || null, sources, history: history.slice(0, 20), revision: (previous?.revision || 0) + 1, createdAt: previous?.createdAt || new Date().toISOString(), updatedAt: new Date().toISOString(), evidence: previous?.evidence || null, delivery: previous?.delivery || null, annotations, tasks, locks, projectId, ...(codeEvidence.length ? { codeEvidence } : {}) }, input.aiCheckpoint);
+  const next = trackAiEdit(previous, { id: previous?.id || crypto.randomUUID(), title, html, templateId, brief: brief || null, sources, history: trimHistory(history), ...(reviewArchive.length ? {reviewArchive} : {}), revision: (previous?.revision || 0) + 1, createdAt: previous?.createdAt || new Date().toISOString(), updatedAt: new Date().toISOString(), evidence: previous?.evidence || null, delivery: previous?.delivery || null, annotations, tasks, locks, projectId, ...(clauseTests.length ? {clauseTests} : {}), ...(review ? {review} : {}), ...(codeEvidence.length ? { codeEvidence } : {}) }, input.aiCheckpoint);
+  if (input.restoreHistoryId || (input.undoHistoryId && input.undoHistoryId === previous?.aiEdit?.historyId)) next.aiEdit = null;
+  return recordDecision(next, previous, input);
 }
 function validateCustomTemplate(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new UserError('模板格式不正确。');
@@ -211,7 +231,7 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
       }
       if (accounts) {
         accounts.limit(`api:${session.user.id}`, 300, 60_000);
-        const expensive = req.method !== 'GET' && /\/api\/(generate|providers\/(test|models)|office\/(agent|call|extract|upload|docx-preview|convert-doc|selection(?:\/save)?|review\/apply)|projects\/project-[a-zA-Z0-9-]{1,40}\/decisions\/[a-zA-Z0-9-]{1,80}\/versions)$/.test(path);
+        const expensive = req.method !== 'GET' && /\/api\/(generate|documents\/[^/]+\/source-location|export\/(preview|bundle)|providers\/(test|models)|office\/(agent|call|extract|upload|docx-preview|convert-doc|selection(?:\/save)?|review\/apply)|projects\/project-[a-zA-Z0-9-]{1,40}\/decisions\/[a-zA-Z0-9-]{1,80}\/versions)$/.test(path);
         if (expensive) {
           accounts.limit(`work:${session.user.id}`, 30, 60_000);
           const userId = session.user.id, activeForUser = activeByUser.get(userId) || 0;
@@ -230,7 +250,7 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
       const projectFor = document => (store.state.projects || []).find(item => item.id === document?.projectId) || null;
       const withProjectSources = document => {
         const project = projectFor(document);
-        return { ...document, sources: mergeSources(document.sources, project), reviewRules: project?.reviewRules || [] };
+        return { ...document, sources: mergeSources(document.sources, project), projectFacts:project?.facts || [], reviewRules: project?.reviewRules || [] };
       };
       const recipeList = () => [...builtinRecipes(), ...(store.state.recipes || [])];
       const token = session.token, secrets = new Map();
@@ -428,6 +448,7 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
           if (input?.revision !== document.revision) throw new UserError('文档已更新。请等待保存后重新选取原文。', 409);
           annotations = updateAnnotations(document.annotations || [], input, annotationId, document.html);
           document.annotations = annotations;
+          document.delivery = null;
           document.updatedAt = new Date().toISOString();
           return documents;
         });
@@ -443,7 +464,7 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
           const document = documents.find(item => item.id === documentId);
           if (!document) throw new UserError('文档不存在。请刷新页面。', 404);
           report = document.delivery;
-          if (!report || report.forRevision !== document.revision || input.at !== report.at || (report.reviewRulesKey || '') !== (projectFor(document)?.reviewRules || []).map(rule => rule.id).join(',')) {
+          if (!report || report.forRevision !== document.revision || (report.factRevision||0)!==(projectFor(document)?.factRevision||0) || input.at !== report.at || (report.reviewRulesKey || '') !== (projectFor(document)?.reviewRules || []).map(rule => rule.id).join(',')) {
             throw new UserError('检查结果已更新。请重新检查后再确认。', 409);
           }
           const issue = report.issues.find(item => item.id === issueId);
@@ -510,23 +531,47 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
         });
         return send(200, { locks });
       }
+      const locateSource=idPath('source-location').exec(path);
+      if (req.method==='POST' && locateSource) {
+        const input=await readJson(req,4000);
+        const document=store.state.documents.find(item=>item.id===locateSource[1]);
+        if (!document || document.revision!==input.revision) throw new UserError('文档已更新，请重新打开总览。',409);
+        const item=document.sources.find(s=>s.id===input.sourceId);
+        if (!item?.officeId) throw new UserError('原文件已不可用，请重新导入资料。',404);
+        await office.prepare();
+        const result=await searchSources(office,{files:[item.officeId],query:input.query,limit:12},{signal:requestAbort.signal});
+        return send(200,result.data);
+      }
       const tasksMatch = idPath('tasks').exec(path);
       if (req.method === 'POST' && tasksMatch) {
         const id = tasksMatch[1];
         const input = await readJson(req, 200_000);
         const incoming = Array.isArray(input.tasks) ? input.tasks : [input.task];
         if (!incoming.length || incoming.length > 20) throw new UserError('一次最多排 20 个任务。');
-        let tasks = [];
+        let tasks = [], initialized;
         await store.updateDocuments(documents => {
-          const document = documents.find(item => item.id === id);
+          let document = documents.find(item => item.id === id);
           if (!document) throw new UserError('文档不存在。请刷新页面。', 404);
+          if (input.revision!==undefined && document.revision!==input.revision) throw new UserError('正文已变化，请重新规划任务。',409);
           const existing = Array.isArray(document.tasks) ? document.tasks : [];
           if (existing.length + incoming.length > 80) throw new UserError('队列最多 80 个任务，请先清理已完成的任务。');
+          const planned=incoming.filter(task=>task?.kind==='chapter' && task.createHeading===true);
+          if (planned.length) {
+            if(input.revision!==document.revision || document.html.replace(/<\/?(?:p|div|br)\s*\/?>|&nbsp;|\s/gi,'') || existing.some(row=>row.status==='running')) throw new UserError('只可在已保存的空白文档创建计划章节。',409);
+            const titles=planned.map(row=>string(row.chapterTitle,100,'章节标题').trim());
+            if(titles.some(title=>!title || /[<>\r\n]/.test(title)) || new Set(titles).size!==titles.length) throw new UserError('请使用不重复的纯文字标题。');
+            const html=titles.map(title=>'<h2>'+title.replaceAll('&','&amp;')+'</h2><p><br></p>').join('');
+            const index=documents.indexOf(document);
+            initialized=document=validateDocument({...document,html,snapshot:'创建计划章节前'},document,{customTemplates:store.state.customTemplates||[]});
+            documents[index]=document;
+            const sections=sectionMap(html).sections;
+            planned.forEach((task,i)=>{task.chapterKey=sections[i].key;});
+          }
           document.tasks = normalizeTasks([...existing, ...incoming.map(item => ({ ...item, status: 'queued' }))], existing);
           tasks = document.tasks;
           return documents;
         });
-        return send(201, { tasks });
+        return send(201, { tasks, ...(initialized?{document:initialized}:{}) });
       }
       const taskMatch = /^\/api\/documents\/([a-zA-Z0-9-]{1,80})\/tasks\/(task-[a-zA-Z0-9]{1,20})$/.exec(path);
       if (taskMatch && ['DELETE', 'PATCH'].includes(req.method)) {
@@ -543,7 +588,7 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
           if (task.status === 'running') throw new UserError('任务正在执行，请等它结束后再操作。', 409);
           document.tasks = req.method === 'DELETE'
             ? list.filter(item => item.id !== taskId)
-            : list.map(item => item.id === taskId ? { ...item, status: input.status === 'skipped' ? 'skipped' : 'queued', message: '', finishedAt: null } : item);
+            : list.map(item => item.id === taskId ? { ...item, ...(typeof input.instruction==='string'?{instruction:string(input.instruction,2000,'任务要求')}:{}), status: input.status === 'skipped' ? 'skipped' : 'queued', message: '', finishedAt: null } : item);
           tasks = document.tasks;
           return documents;
         });
@@ -653,10 +698,19 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
       const projectMatch = /^\/api\/projects\/(project-[a-zA-Z0-9-]{1,40})(\/.*)?$/.exec(path);
       if (projectMatch) {
         const rest = projectMatch[2] || '';
-        const inputLimit = rest === '/sources' ? 2_000_000 : !rest || rest === '/material-requests' ? 20_000 : 4000;
+        const inputLimit = rest === '/facts' ? 150000 : rest === '/sources' ? 2_000_000 : !rest || rest === '/material-requests' ? 20_000 : 4000;
         const input = ['POST', 'PATCH'].includes(req.method) ? await readJson(req, inputLimit) : {};
         const project = (store.state.projects || []).find(item => item.id === projectMatch[1]);
         if (!project) throw new UserError('项目不存在，可能已被删除。', 404);
+        if (req.method==='PATCH' && rest==='/facts') {
+          let facts;
+          try {facts=normalizeFacts(input.facts);} catch(error) {throw new UserError(error.message);}
+          const next=await updateProject(store,project.id,current=>{
+            if ((current.factRevision||0)!==input.revision) throw new UserError('项目字段已更新，请重新打开总览。',409);
+            return {...current,facts,factRevision:input.revision+1};
+          });
+          return send(200,{project:next});
+        }
         const followup = await projectFollowup({ store, office, project, rest, input, method: req.method, signal: requestAbort.signal,
           validateDocument: (value, before) => validateDocument(value, before, { customTemplates: store.state.customTemplates || [] }) });
         if (followup) return send(200, followup);
@@ -791,10 +845,24 @@ export async function createApp({ dataDir = join(root, '.data'), port = Number(p
         finally { stream.close(); }
         return;
       }
-      if (req.method === 'POST' && path === '/api/export/docx') {
+      if (req.method === 'POST' && ['/api/export/docx','/api/export/preview','/api/export/bundle'].includes(path)) {
         // PNG export can be larger than the compact images stored in the editor.
         const input = await readJson(req, 24_000_000);
-        const buffer = createDocx(string(input.title, 200, '标题'), input.blocks, input.images);
+        const buffer = createDocx(string(input.title, 200, '标题'), input.blocks, input.images,input.style);
+        if (path==='/api/export/preview') {
+          const result=await previewDocx(office,{id:'export.docx',start:input.start},{signal:requestAbort.signal,generated:buffer});
+          return send(200,result);
+        }
+        if (path==='/api/export/bundle') {
+          const doc=store.state.documents.find(d=>d.id===input.documentId);
+          if (!doc || doc.revision!==input.revision || doc.title!==input.title) throw new UserError('正文已变化，请重新导出。',409);
+          const scoped=withProjectSources(doc), project=projectFor(doc);
+          const ledger=documentEvidence(doc,scoped.sources);
+          const report=trackDeliveryIssues(runDeliveryCheck({document:scoped,ledger,project}),doc.delivery,doc.revision);
+          const bytes=await deliveryBundle({doc,word:buffer,parts:input.parts,ledger,report,office,signal:requestAbort.signal});
+          res.writeHead(200,{'Content-Type':'application/zip','Content-Disposition':'attachment; filename=delivery.zip'});
+          return res.end(bytes);
+        }
         res.writeHead(200, { 'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'Content-Disposition': "attachment; filename=document.docx" });
         return res.end(buffer);
       }

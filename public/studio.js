@@ -95,7 +95,7 @@ async function load() {
   level = data.level || 0;
   words = data.words || 0;
   locks = data.locks || {};
-  tasks = data.tasks || [];
+  current.tasks = tasks = data.tasks || [];
   const bootstrap = await app.api('/api/bootstrap');
   projects = bootstrap.projects || [];
   recipes = bootstrap.recipes || [];
@@ -153,6 +153,7 @@ function taskRow(task) {
   const status = TASK_STATUS[task.status] || TASK_STATUS.queued;
   const actions = [];
   if (task.status === 'queued') actions.push(uiHtml`<button class="text-button" data-run-task="${e(task.id)}">执行</button>`, uiHtml`<button class="text-button" data-skip-task="${e(task.id)}">跳过</button>`);
+  if (['failed','queued'].includes(task.status) && ['chapter','whole'].includes(task.kind)) actions.push(uiHtml`<button class="text-button" data-adjust-task="${e(task.id)}">调整</button>`);
   if (task.status === 'failed') actions.push(uiHtml`<button class="text-button" data-run-task="${e(task.id)}">重试</button>`);
   if (task.status !== 'running') actions.push(uiHtml`<button class="text-button" data-delete-task="${e(task.id)}">删除</button>`);
   return `<article class="task-row" data-status="${e(task.status)}">
@@ -397,10 +398,13 @@ async function runTask(taskId) {
   const current = doc();
   if (!current) return;
   busy = true;
+  app.renderDocumentTabs();
   setBadge('studio-state', t('运行中'), 'warn');
   const activity = activityTimeline.start(scope(current));
   activity.record('提交队列任务');
   try {
+    const task=tasks.find(t=>t.id===taskId);
+    if (['whole','chapter'].includes(task?.kind) && !confirm(t('即将修改正文，继续执行？')+'\n'+task.title)) {activity.finish('stopped');return;}
     const result = await executeTask(current, taskId, activity);
     activity.finish('done');
     app.toast(result.task?.message || t('任务已完成'));
@@ -409,35 +413,43 @@ async function runTask(taskId) {
     app.toast(error.message, true);
   } finally {
     busy = false;
+    app.renderDocumentTabs();
     await reload();
   }
 }
 
+let pauseRequested=false;
 async function runAll() {
   if (busy) { app.toast(t('已有任务在执行，请稍候。')); return; }
   const current = doc();
   if (!current) return;
   busy = true;
+  app.renderDocumentTabs();
+  pauseRequested=false;
+  const control=$('studio-run-all');
+  if(control) control.textContent=t('当前步骤后暂停');
   let done = 0;
   let activity;
   try {
     for (let step = 0; step < 20; step++) {
-      if (doc() !== current) break;
+      if (doc() !== current || pauseRequested) break;
       const next = (current.tasks || []).find(task => task.status === 'queued');
       if (!next) break;
       activity ||= activityTimeline.start(scope(current));
       activity.record('提交队列任务', 'notice', { detail: next.title });
+      if (['whole','chapter'].includes(next.kind) && !confirm(t('即将修改正文，继续执行？')+'\n'+next.title+'\n'+next.instruction)) {pauseRequested=true;break;}
       const result = await executeTask(current, next.id, activity);
       if (result.task?.status !== 'done') break;
       done++;
     }
-    activity?.finish(doc() === current ? 'done' : 'stopped');
-    app.toast(done ? t`已执行 ${done} 个任务` : t('队列里没有待执行的任务'));
+    activity?.finish(doc() === current && !pauseRequested ? 'done' : 'stopped');
+    app.toast(pauseRequested?t('已暂停，可继续执行队列'):done ? t`已执行 ${done} 个任务` : t('队列里没有待执行的任务'));
   } catch (error) {
     activity?.finish('failed');
     app.toast(error.message, true);
   } finally {
     busy = false;
+    app.renderDocumentTabs();
     await reload();
   }
 }
@@ -675,7 +687,20 @@ function bind() {
         .catch(error => app.toast(error.message, true));
       return;
     }
-    if (event.target.closest('#studio-run-all')) { runAll(); return; }
+    if (event.target.closest('#studio-run-all')) { if (busy) pauseRequested=true; else runAll(); return; }
+    const adjust=event.target.closest('[data-adjust-task]');
+    if (adjust) {
+      const task=tasks.find(row=>row.id===adjust.dataset.adjustTask);
+      if (!task || busy) return;
+      app.showModal('',uiHtml`<section class="toolbox"><h2>调整任务要求</h2><textarea rows="6" maxlength="2000" id="task-revise">${e(task.instruction)}</textarea><button class="primary" id="task-revise-save">保存</button></section>`);
+      $('task-revise-save').onclick=async()=>{
+        try {
+          const result=await app.api('/api/documents/'+doc().id+'/tasks/'+task.id,{method:'PATCH',body:{instruction:$('task-revise').value}});
+          doc().tasks=tasks=result.tasks; $('modal').close();render();
+        } catch(error){app.toast(error.message,true);}
+      };
+      return;
+    }
     const runButton = event.target.closest('[data-run-task]');
     if (runButton) { runTask(runButton.dataset.runTask); return; }
     const skipButton = event.target.closest('[data-skip-task]');

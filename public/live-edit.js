@@ -53,6 +53,25 @@ export function createLiveEdit(editor, {mode, selection, documentId}) {
       return true;
     },
     html() { return sanitizeHtml(editor.innerHTML); },
-    finish() { unhighlight(); start.remove(); end.remove(); }
+    finish(restoreCaret = false) {
+      let caret;
+      if (restoreCaret && mounted) {
+        caret = document.createRange();
+        if (CSS.highlights && typeof Highlight === 'function') {
+          const changed = document.createRange();
+          changed.setStartAfter(start);
+          changed.setEndBefore(end);
+          const highlight = new Highlight(changed);
+          CSS.highlights.set('accepted-rewrite', highlight);
+          setTimeout(() => {
+            if (CSS.highlights.get('accepted-rewrite') === highlight) CSS.highlights.delete('accepted-rewrite');
+          }, 900);
+        }
+        caret.setStartBefore(end);
+        caret.collapse(true);
+      }
+      unhighlight(); start.remove(); end.remove();
+      return caret;
+    }
   };
 }

@@ -1,5 +1,11 @@
 import { changeLanguage, language, localizePage, t, uiHtml } from './i18n.js';
 import {createLiveEdit} from './live-edit.js';
+import {mountExportTools} from './export-tools.js';
+import {initProjectHome} from './project-home.js';
+import {initEditorTools} from './editor-tools.js';
+import {initDocumentChecks} from './document-checks.js';
+import {bindSelectionTools, reviewRewrite} from './selection-review.js';
+import {parseReview, showReviewList} from './review-list.js';
 import { escapeHtml as e, sanitizeHtml, markdownToHtml, docxContent, editorMarkdown } from './editor.js';
 import { changedMeaning } from './meaning-guard.js';
 import { reviewImpact } from './impact-review.js';
@@ -24,6 +30,11 @@ const savingDocuments = new Set();
 const recovery = createRecoveryStore();
 let backupUI;
 const recoveryOwner = () => state.user?.id || 'local';
+let documentTabs = [];
+let renderedDocumentTabs = '';
+let changingDocument = false;
+const editorPositions = new Map();
+const documentTabsKey = () => `lingjian.documentTabs.${recoveryOwner()}`;
 let writingTimeline;
 const writingScope = doc => JSON.stringify([recoveryOwner(), doc.id]);
 function rememberDraft(doc, owner = recoveryOwner()) {
@@ -36,6 +47,7 @@ function saveNotice(message = '') {
   $('save-recovery-message').textContent = message;
 }
 let officeUI, adminUI, qualityUI, studioUI, annotationUI;
+let checksUI;
 let modelListController, modelListVersion = 0;
 const templateLabel = (template, value) => template.category === '我的模板' ? value : t(value);
 const formatDate = value => new Intl.DateTimeFormat(language, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(value));
@@ -101,6 +113,27 @@ function bindSidebar() {
     updateSidebarToggle();
   };
   $('sidebar-close').onclick = closeSidebarDrawer;
+  const tabs = [$('recent-tab'), $('outline-tab')];
+  function selectTab(target) {
+    for (const tab of tabs) {
+      const selected = tab === target;
+      tab.setAttribute('aria-selected', String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      $(tab.getAttribute('aria-controls')).hidden = !selected;
+    }
+    if (target === $('outline-tab')) updateActiveHeading();
+  }
+  for (const tab of tabs) {
+    tab.onclick = () => selectTab(tab);
+    tab.onkeydown = event => {
+      if (!['Home','End','ArrowLeft','ArrowRight'].includes(event.key)) return;
+      event.preventDefault();
+      const next = event.key === 'Home' ? tabs[0] : event.key === 'End' ? tabs[1] : tabs.find(item => item !== tab);
+      selectTab(next);
+      next.focus();
+    };
+  }
+  $('paper-scroll').addEventListener('scroll', updateActiveHeading, {passive:true});
   sidebar.addEventListener('keydown', event => {
     if (event.key === 'Escape') closeSidebarDrawer();
   });
@@ -112,12 +145,16 @@ function bindSidebar() {
 function setView(view) {
   if (state.busy && view !== state.view) { toast(t('请先停止当前任务，再切换页面。')); return; }
   if(view==='admin'&&state.user?.role!=='admin'){toast(t('此入口需要管理员权限。'),true);return;}
+  if (state.view === 'documents' && view !== 'documents') rememberEditorPosition();
   state.view = view;
-  $('desk-actions').hidden = view !== 'documents';
+  if (view !== 'documents') $('recent-tab').click();
+  $('desk-actions').hidden = view !== 'documents' || !state.doc;
+  $('back-to-editor').hidden = view === 'documents';
+  $('document-tab-bar').hidden = view !== 'documents';
   $('document-menu').open = false;
   for (const name of ['documents', 'templates', 'settings', 'office', 'admin', 'manual']) $(`${name}-view`).hidden = name !== view;
   document.querySelectorAll('[data-view]').forEach(button => button.classList.toggle('active', button.dataset.view === view));
-  $('breadcrumb-current').textContent = ({ documents: t('我的文档'), templates: t('模板中心'), settings: t('模型配置'), office:t('文件处理'), admin:t('管理端'), manual:t('使用手册') })[view];
+  $('breadcrumb-current').textContent = ({ documents: t('正文'), templates: t('模板中心'), settings: t('模型配置'), office:t('文件处理'), admin:t('管理端'), manual:t('使用手册') })[view];
   closeSidebarDrawer();
   if (view === 'manual') { document.body.classList.add('manual-open'); $('manual-view').scrollTop = 0; }
   else document.body.classList.remove('manual-open');
@@ -127,24 +164,158 @@ function setView(view) {
   if (view === 'settings') { renderProviders(); if (!$('provider-id').value && !$('provider-name').value) fillProvider(activeProvider()); }
 }
 function renderDocuments() {
-  $('document-count').textContent = state.documents.length;
   $('document-list').innerHTML = state.documents.map(doc => uiHtml`<div class="document-row ${state.doc?.id === doc.id ? 'selected' : ''}"><button class="document-link" data-document="${e(doc.id)}" title="${e(doc.title)}">${icon('doc')}<span>${e(doc.title)}</span></button><button class="document-delete icon-button" data-delete-document="${e(doc.id)}" aria-label="删除 ${e(doc.title)}" title="删除文档">${icon('trash')}</button></div>`).join('') || uiHtml('<p class="sidebar-empty">暂无文档</p>');
+  renderDocumentTabs();
 }
+function renderDocumentTabs() {
+  const list = $('document-tabs');
+  const byId = new Map(state.documents.map(doc => [doc.id, doc]));
+  const generating = state.busy || studioUI?.busy;
+  const markup = documentTabs.map(id => {
+    const doc = byId.get(id);
+    if (!doc) return '';
+    const active = doc === state.doc;
+    const title = e(doc.title);
+    const busy = generating && active ? `<span class="document-tab-status">${e(t('生成中'))}</span>` : '';
+    return `<div class="document-tab${active ? ' active' : ''}"><button type="button" class="document-tab-open" data-open-tab="${e(id)}" aria-pressed="${active}" title="${title}"><span class="document-tab-title">${title}</span>${busy}</button><button type="button" class="document-tab-close" data-close-tab="${e(id)}" aria-label="${e(t`关闭 ${doc.title}`)}" title="${e(t('关闭标签'))}">×</button></div>`;
+  }).join('');
+  // Updating saved titles must not interrupt keyboard focus or change the visible tabs.
+  if (renderedDocumentTabs !== markup) {
+    const focused = document.activeElement;
+    const openId = focused?.dataset.openTab;
+    const closeId = focused?.dataset.closeTab;
+    const scrollLeft = list.scrollLeft;
+    list.innerHTML = markup;
+    renderedDocumentTabs = markup;
+    const replacement = [...list.querySelectorAll('button')].find(button =>
+      (openId && button.dataset.openTab === openId) || (closeId && button.dataset.closeTab === closeId));
+    replacement?.focus({ preventScroll: true });
+    list.scrollLeft = scrollLeft;
+  }
+}
+function persistDocumentTabs() {
+  try { localStorage.setItem(documentTabsKey(), JSON.stringify({ ids: documentTabs, active: state.doc?.id || null })); } catch {}
+}
+function restoreDocumentTabs() {
+  let saved, legacy;
+  try {
+    saved = JSON.parse(localStorage.getItem(documentTabsKey()));
+    legacy = localStorage.getItem(`lingjian.currentDocument.${recoveryOwner()}`);
+  } catch {}
+  const byId = new Map(state.documents.map(doc => [doc.id, doc]));
+  const initial = byId.has(legacy) ? legacy : state.documents[0]?.id;
+  documentTabs = Array.isArray(saved?.ids)
+    ? [...new Set(saved.ids.filter(id => byId.has(id)))]
+    : initial ? [initial] : [];
+  state.doc = byId.get(documentTabs.includes(saved?.active) ? saved.active : documentTabs[0]) || null;
+  editorPositions.clear();
+}
+function selectionPoint(root, node, offset) {
+  if (!node || !root.contains(node)) return null;
+  const path = [];
+  while (node !== root) {
+    const parent = node.parentNode;
+    path.unshift(Array.prototype.indexOf.call(parent.childNodes, node));
+    node = parent;
+  }
+  return { path, offset };
+}
+function resolveSelectionPoint(root, point) {
+  const node = point.path.reduce((parent, index) => parent?.childNodes[index], root);
+  const length = node?.nodeType === Node.TEXT_NODE ? node.length : node?.childNodes.length;
+  return node && point.offset <= length ? [node, point.offset] : null;
+}
+function rememberEditorPosition() {
+  if (!state.doc || state.view !== 'documents' || $('paper-scroll').hidden) return;
+  const editor = $('editor');
+  const selection = document.getSelection();
+  const { id, html } = state.doc;
+  const anchor = selectionPoint(editor, selection.anchorNode, selection.anchorOffset);
+  const focus = selectionPoint(editor, selection.focusNode, selection.focusOffset);
+  const previous = editorPositions.get(id);
+  const points = anchor && focus ? { anchor, focus } : previous?.html === html ? previous.points : null;
+  editorPositions.set(id, { html, points, scrollTop: $('paper-scroll').scrollTop });
+}
+function restoreEditorPosition(focusEditor) {
+  const editor = $('editor');
+  const position = editorPositions.get(state.doc?.id);
+  if (focusEditor && state.doc) {
+    editor.focus({ preventScroll: true });
+    const points = position?.html === state.doc.html ? position.points : null;
+    const anchor = points && resolveSelectionPoint(editor, points.anchor);
+    const focus = points && resolveSelectionPoint(editor, points.focus);
+    if (anchor && focus) document.getSelection().setBaseAndExtent(...anchor, ...focus);
+  }
+  $('paper-scroll').scrollTo({ top: position?.scrollTop || 0, behavior: 'instant' });
+  $('document-tabs').querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+}
+let outlineHeadings = [];
+const foldedHeadings = new WeakSet();
+let endHeading = null;
 function renderOutline() {
   const headings = [...$('editor').querySelectorAll('h1,h2,h3,h4')];
+  outlineHeadings = headings;
+  if (!headings.includes(endHeading)) endHeading = null;
   $('outline-count').textContent = headings.length ? `${headings.length}` : '';
   $('outline-list').innerHTML = headings.map((heading, index) => `<button data-heading="${index}" class="outline-item ${['H3', 'H4'].includes(heading.tagName) ? 'nested' : ''}" title="${e(heading.textContent)}">${e(heading.textContent || t('未命名章节'))}</button>`).join('') || uiHtml('<span class="sidebar-empty">添加标题后，在这里快速定位。</span>');
+  const stack=[];
+  for (const [i,row] of [...$('outline-list').children].entries()) {
+    const heading=headings[i];
+    if (!heading) break;
+    while(stack.length && stack.at(-1).tagName>=heading.tagName) stack.pop();
+    row.hidden=stack.length>0;
+    if (headings[i+1]?.tagName>heading.tagName) {
+      const folded=foldedHeadings.has(heading);
+      const toggle=document.createElement('span');
+      toggle.dataset.fold=i;
+      toggle.textContent=folded?'▸':'▾';
+      toggle.title=t('折叠或展开子标题');
+      row.setAttribute('aria-expanded',String(!folded));
+      row.prepend(toggle);
+      if(folded)stack.push(heading);
+    }
+  }
+  updateActiveHeading();
+}
+function updateActiveHeading() {
+  const list = $('outline-list'), scroller = $('paper-scroll');
+  if (list.hidden || !scroller.clientHeight || !outlineHeadings.length) return;
+  // Only measure a few headings per scroll, even for a long report.
+  const top = scroller.getBoundingClientRect().top + 48;
+  let index = 0, high = outlineHeadings.length;
+  while (index + 1 < high) {
+    const mid = (index + high) >> 1;
+    if (outlineHeadings[mid].getBoundingClientRect().top <= top) index = mid;
+    else high = mid;
+  }
+  // Multiple final headings may share the same maximum scroll position.
+  if (scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 1) endHeading = null;
+  else if (endHeading) index = outlineHeadings.indexOf(endHeading);
+  else if (scroller.scrollTop > 0) index = outlineHeadings.length - 1;
+  const current = list.querySelector('[aria-current]');
+  while (index>0 && list.children[index]?.hidden) index--;
+  const active = list.children[index];
+  if (!active || current === active) return;
+  current?.removeAttribute('aria-current');
+  active.setAttribute('aria-current','location');
+  const bounds = list.getBoundingClientRect(), row = active.getBoundingClientRect();
+  if (row.top < bounds.top || row.bottom > bounds.bottom) {
+    list.scrollBy({top:row.top < bounds.top ? row.top - bounds.top : row.bottom - bounds.bottom, behavior:'instant'});
+  }
 }
 function updateStats() {
   const content = $('editor').textContent;
   const count = content.replace(/\s/g, '').length;
-  const minutes = language === 'en' ? (content.match(/\S+/g)?.length || 0) / 225 : count / 450;
   $('word-count').textContent = t`${count.toLocaleString(language)} 字`;
-  $('reading-time').textContent = t`约 ${Math.max(1, Math.ceil(minutes))} 分钟阅读`;
   $('paper-title').textContent = state.doc?.title || t('未命名文档');
   renderOutline();
+  checksUI?.refresh();
 }
 function renderCurrent() {
+  $('desk-actions').hidden = state.view !== 'documents' || !state.doc;
+  document.querySelector('.editor-toolbar').hidden = !state.doc;
+  $('start-writing').hidden = Boolean(state.doc);
+  $('editor').hidden = !state.doc;
   $('document-title').value = state.doc?.title || '';
   $('document-title').disabled = !state.doc;
   $('editor').innerHTML = sanitizeHtml(state.doc?.html || '');
@@ -154,9 +325,11 @@ function renderCurrent() {
   $('template-badge').hidden = !template;
   $('save-status').textContent = t('已保存');
   $('source-query').value = '';
-  clearFragment(); $('sent-fragment').hidden = true; $('selection-status').textContent = t('A4 文档 · 自由编辑');
+  clearFragment(); $('sent-fragment').hidden = true;
   closeAiReport(); refreshAiControls();
   state.result = null; $('generation-result').hidden = true; $('assistant-welcome').hidden = false;
+  $('resume-review').hidden = !state.doc?.review;
+  if (state.doc?.review) restoreReviewList();
   writingTimeline?.show(state.doc ? writingScope(state.doc) : null);
   qualityUI?.reset();
   studioUI?.reset();
@@ -174,12 +347,17 @@ function applyDocument(updated) {
     evidence: updated.evidence, delivery: updated.delivery, annotations: updated.annotations, tasks: updated.tasks, locks: updated.locks, projectId: updated.projectId, codeEvidence: updated.codeEvidence
   });
   current._dirty = false;
+  current.review = updated.review;
+  current.reviewArchive = updated.reviewArchive || [];
+  current.clauseTests = updated.clauseTests || [];
+  $('resume-review').hidden = !current.review;
   $('document-title').value = current.title;
   $('editor').innerHTML = sanitizeHtml(current.html);
   if (state.selection) clearFragment({ keepRewrite: true });
   $('save-status').textContent = t('已保存');
   updateStats(); renderDocuments(); qualityUI?.refreshIndicators(); studioUI?.refreshBadge();
   annotationUI?.refresh();
+  if (current.review && state.result?.report) restoreReviewList();
 }
 function dirty() {
   if (!state.doc || state.busy) return;
@@ -218,17 +396,20 @@ function saveCurrent(snapshot = null, aiEdit = null) {
     rememberDraft(doc, owner);
     if (state.doc?.id === doc.id) $('save-status').textContent = t('正在保存…');
     const edit = aiEdit || doc._pendingAiEdit;
-    const body = { title: doc.title, html: doc.html, templateId: doc.templateId, brief: doc.brief || null, sources: structuredClone(doc.sources), revision: doc.revision, snapshot, ...(edit ? {aiCheckpoint: { ...edit }} : {}) };
+    const body = { title: doc.title, html: doc.html, templateId: doc.templateId, brief: doc.brief || null, sources: structuredClone(doc.sources), revision: doc.revision, snapshot, ...(doc._newReview ? {newReview:true} : {}), ...(doc.review ? {review:doc.review} : {}), ...(edit ? {aiCheckpoint: { ...edit }} : {}) };
     doc._dirty = false;
     savingDocuments.add(doc);
     try {
       const result = await putDocument(doc, owner, body);
       doc.revision = result.document.revision; doc.history = result.document.history; doc.updatedAt = result.document.updatedAt; doc.aiEdit = result.document.aiEdit;
+      const savedDraft = {...doc};
       doc.codeEvidence = result.document.codeEvidence;
+      doc.reviewArchive = result.document.reviewArchive || [];
+      if (body.newReview && doc.review === body.review) delete doc._newReview;
       doc.annotations = result.document.annotations;
       if (state.doc === doc) annotationUI?.refresh();
       if (edit && doc._pendingAiEdit?.id === edit.id && doc._pendingAiEdit.status === edit.status) delete doc._pendingAiEdit;
-      if (!doc._dirty) recovery.acknowledge(owner, doc);
+      if (!doc._dirty) recovery.acknowledge(owner, savedDraft);
       else rememberDraft(doc, owner);
       backupUI?.updateCount();
       refreshAiControls(false);
@@ -250,19 +431,79 @@ function saveCurrent(snapshot = null, aiEdit = null) {
   saveTail = task; return task;
 }
 async function flushSave() { await saveCurrent(); if (state.doc?._dirty) await saveCurrent(); }
+async function saveBeforeDocumentChange() {
+  rememberEditorPosition();
+  await flushSave();
+  if (state.doc?._dirty) throw new Error(t('还有修改等待保存，请稍后再切换文档。'));
+  if ($('workspace-shell').hidden) throw new Error(t('工作区已关闭，请重新打开后查看恢复草稿。'));
+  checkDocumentChange();
+  rememberEditorPosition();
+}
+function checkDocumentChange() {
+  if (state.busy) throw new Error(t('请先停止当前生成任务，再切换文档。'));
+  if (studioUI?.busy) throw new Error(t('已有任务在执行，请稍候。'));
+}
+async function changeDocument(action) {
+  checkDocumentChange();
+  if (changingDocument) return;
+  changingDocument = true;
+  try { return await action(); }
+  finally { changingDocument = false; }
+}
+function activateDocument(doc) {
+  if (doc && !documentTabs.includes(doc.id)) documentTabs.push(doc.id);
+  const changed = state.doc !== doc;
+  state.doc = doc;
+  persistDocumentTabs();
+  setView('documents');
+  if (changed) {
+    renderCurrent();
+    saveNotice();
+  } else {
+    qualityUI.reset();
+    studioUI.reset();
+    closeAiReport();
+  }
+  restoreEditorPosition(true);
+  if (!doc) $('start-writing').focus({ preventScroll: true });
+}
 async function selectDocument(id) {
-  if (state.busy) { toast(t('请先停止当前生成任务，再切换文档。')); return; }
-  await flushSave(); const doc = state.documents.find(item => item.id === id); if (!doc) return;
-  state.doc = doc; try { localStorage.setItem(`lingjian.currentDocument.${state.user?.id || 'local'}`, id); } catch {}
-  setView('documents'); renderCurrent(); saveNotice(); $('paper-scroll').scrollTop = 0;
+  return changeDocument(async () => {
+    if (state.doc?.id !== id) await saveBeforeDocumentChange();
+    else rememberEditorPosition();
+    const doc = state.documents.find(item => item.id === id);
+    if (doc) activateDocument(doc);
+  });
+}
+function removeDocumentTab(id) {
+  const index = documentTabs.indexOf(id);
+  if (index === -1) return null;
+  documentTabs.splice(index, 1);
+  editorPositions.delete(id);
+  const nextId = documentTabs[index] || documentTabs[index - 1];
+  return state.documents.find(doc => doc.id === nextId) || null;
+}
+function closeDocumentTab(id) {
+  return changeDocument(async () => {
+    const active = state.doc?.id === id;
+    if (active) await saveBeforeDocumentChange();
+    const next = removeDocumentTab(id);
+    if (active) activateDocument(next);
+    else {
+      persistDocumentTabs();
+      renderDocumentTabs();
+      $('document-tabs').querySelector('.active button')?.focus({ preventScroll: true });
+    }
+  });
 }
 async function openProjectPassage({ documentId, quote }) {
   if (!state.documents.some(doc => doc.id === documentId)) throw new Error(t('文档列表已变化，请刷新后再定位。'));
   await selectDocument(documentId);
-  if (state.doc?.id !== documentId || state.busy) return;
+  if (state.doc?.id !== documentId || state.busy || !quote) return;
   const normalize = value => value.normalize('NFKC').replace(/\s+/g, '');
   const expected = normalize(quote);
-  const matches = [...$('editor').querySelectorAll('p,li,blockquote,tr,div')].filter(node => normalize(node.textContent).includes(expected));
+  const matches = [...$('editor').querySelectorAll('p,h1,h2,h3,h4,li,blockquote,tr,div,pre')].filter(node =>
+    normalize(node.tagName==='TR'?[...node.cells].map(c=>c.textContent).join('：'):node.textContent).includes(expected));
   const leaves = matches.filter(node => !matches.some(other => other !== node && node.contains(other)));
   if (leaves.length !== 1) throw new Error(t('正文已变化或有多处匹配，请重新检查后定位。'));
   const [node] = leaves;
@@ -283,11 +524,16 @@ function applyProjectDocuments(documents) {
 }
 
 async function createDocument(title, template = null, html = '') {
-  if (state.busy) throw new Error(t('请先停止当前生成任务，再新建文档。'));
-  await flushSave();
-  const result = await api('/api/documents', { method: 'POST', body: { title, html: template ? markdownToHtml(template.content) : html, templateId: template?.id || null, sources: [] } });
-  state.documents.unshift(result.document); await selectDocument(result.document.id);
-  $('modal').close(); toast(template ? t`已使用「${template.title}」创建文档` : t('新文档已创建'));
+  return changeDocument(async () => {
+    await saveBeforeDocumentChange();
+    const result = await api('/api/documents', { method: 'POST', body: { title, html: template ? markdownToHtml(template.content) : html, templateId: template?.id || null, sources: [] } });
+    state.documents.unshift(result.document);
+    renderDocuments();
+    $('modal').close();
+    await saveBeforeDocumentChange();
+    activateDocument(result.document);
+    toast(template ? t`已使用「${template.title}」创建文档` : t('新文档已创建'));
+  });
 }
 function newDocumentModal() {
   showModal('', uiHtml`<h2>新建文档</h2><label class="modal-label">文档名称<input id="new-title" placeholder="未命名文档" maxlength="200"></label><div class="modal-choice"><button class="primary" id="create-blank">${icon('plus')}创建空白文档</button><button class="secondary" id="choose-template">${icon('grid')}从模板开始</button></div>`);
@@ -304,16 +550,17 @@ function confirmDeleteDocument(id) {
   confirm.onclick = async () => {
     confirm.disabled = true;
     try {
-      if (state.busy) throw new Error(t('请先停止生成任务。'));
-      await flushSave();
-      await api(`/api/documents/${id}`, { method: 'DELETE', body: { revision: doc.revision ?? 0 } });
-      state.documents = state.documents.filter(item => item.id !== id);
-      if (state.doc?.id === id) {
-        state.doc = state.documents[0] || null;
-        renderCurrent();
-      }
-      backupUI?.updateCount();
-      renderDocuments(); $('modal').close(); toast(t('文档已删除'));
+      await changeDocument(async () => {
+        await saveBeforeDocumentChange();
+        await api(`/api/documents/${id}`, { method: 'DELETE', body: { revision: doc.revision ?? 0 } });
+        state.documents = state.documents.filter(item => item.id !== id);
+        const next = removeDocumentTab(id);
+        $('modal').close();
+        if (state.doc?.id === id) activateDocument(next);
+        else persistDocumentTabs();
+        backupUI?.updateCount();
+        renderDocuments(); toast(t('文档已删除'));
+      });
     } catch (error) { toast(error.message, true); }
     finally { confirm.disabled = false; }
   };
@@ -327,7 +574,9 @@ function renderTemplates() {
   $('template-result-count').textContent = t`显示 ${list.length} / ${state.templates.length} 份模板`;
   const rows = list.map(item => {
     const formats = [...new Set(item.assets.map(asset => asset.format === 'MD' ? 'Markdown' : asset.format))];
-    return `<tr data-template="${e(item.id)}"><td><button type="button" class="template-name">${icon('doc')}<span>${e(templateLabel(item, item.title))}</span></button></td><td>${formats.map(e).join(' / ')}</td><td>${e(t(item.category))}</td></tr>`;
+    const fileIcon = formats.some(format => format === 'XLSX' || format === 'XLS') ? 'table' : 'doc';
+    const labels = formats.map(format => `<span class="file-format">${e(format)}</span>`).join(' ');
+    return `<tr data-template="${e(item.id)}"><td><button type="button" class="template-name">${icon(fileIcon)}<span>${e(templateLabel(item, item.title))}</span></button></td><td>${labels}</td><td>${e(t(item.category))}</td></tr>`;
   });
   $('template-grid').innerHTML = rows.length
     ? uiHtml`<table class="directory-table"><caption class="visually-hidden">模板目录</caption><thead><tr><th scope="col">名称</th><th scope="col">格式</th><th scope="col">分类</th></tr></thead><tbody>${rows.join('')}</tbody></table>`
@@ -514,16 +763,17 @@ function deleteProvider(id) {
 function renderSources() {
   const sources = state.doc?.sources || [];
   $('source-count').textContent = sources.length;
-  $('sources-list').innerHTML = sources.map(source => uiHtml`<div class="source-item"><label><input type="checkbox" data-source-toggle="${e(source.id)}" ${source.enabled !== false ? 'checked' : ''}>${icon('doc')}<span><strong>${e(source.name)}</strong><small>${source.text.length.toLocaleString()} 字符 · ${source.enabled !== false ? t('随任务发送') : t('已停用')}</small></span></label>${isCodeSource(source.name) ? uiHtml`<button type="button" class="text-button" data-replace-code="${e(source.id)}">更新代码</button>` : ''}<button class="icon-button" data-remove-source="${e(source.id)}" aria-label="移除资料 ${e(source.name)}">${icon('close')}</button></div>`).join('') || uiHtml('<p class="sources-empty">还没有添加资料。<br>项目介绍、会议记录、数据说明都可以。</p>');
+  $('source-count').hidden = !sources.length;
+  $('sources-list').innerHTML = sources.map(source => uiHtml`<div class="source-item"><label><input type="checkbox" data-source-toggle="${e(source.id)}" ${source.enabled !== false ? 'checked' : ''}>${icon('doc')}<span><strong>${e(source.name)}</strong><small>${source.text.length.toLocaleString()} 字符 · ${source.enabled !== false ? t('随任务发送') : t('已停用')}</small></span></label><button type="button" class="text-button" data-replace-code="${e(source.id)}">${isCodeSource(source.name)?t('更新代码'):t('更新资料')}</button><button class="icon-button" data-remove-source="${e(source.id)}" aria-label="移除资料 ${e(source.name)}">${icon('close')}</button></div>`).join('') || uiHtml('<p class="sources-empty">还没有添加资料。<br>项目介绍、会议记录、数据说明都可以。</p>');
   updateWritingNote();
 }
 function updateWritingNote() {
   const notes = {
     write: '新稿将替换正文，可停止或撤回。',
     continue: '续写内容将追加到文末，可停止或撤回。',
-    rewrite: '仅替换所选片段，可停止或撤回。',
+    rewrite: '先查看修改，采用后替换选区。',
     outline: '大纲将在单独的视图中打开。',
-    review: '审阅意见将在单独的视图中打开。'
+    review: '在写作工具中逐条核对全文修改建议。'
   };
   const mode = $('task-mode').value;
   document.querySelector('.composer-note').textContent = t(notes[mode]);
@@ -535,6 +785,8 @@ function updateWritingNote() {
 }
 function switchAssistant(tab) {
   const sources = tab === 'sources'; $('writing-tab').setAttribute('aria-selected', String(!sources)); $('sources-tab').setAttribute('aria-selected', String(sources));
+  $('writing-tab').tabIndex = sources ? -1 : 0;
+  $('sources-tab').tabIndex = sources ? 0 : -1;
   $('writing-panel').hidden = sources; $('sources-panel').hidden = !sources; $('composer').hidden = sources;
 }
 async function readTextFile(file) {
@@ -544,15 +796,20 @@ async function readTextFile(file) {
   if (bytes[0] === 255 && bytes[1] === 254) return new TextDecoder('utf-16le').decode(bytes);
   try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return new TextDecoder('gb18030').decode(bytes); }
 }
+async function extractReference(file) {
+  if (!/\.(docx|pdf|xlsx|xlsm|pptx)$/i.test(file.name)) return {text:await readTextFile(file)};
+  const {text,warnings,officeId}=await officeUI.uploadAndExtract(file);
+  return {text,officeId,extractionNote:(warnings || []).join(' ').slice(0,500)};
+}
 async function addSources(files) {
   const doc = state.doc;
   if (!doc) return;
   const pending = [];
   for (const file of files) {
     if (!isCodeSource(file.name) && !/\.(txt|md|markdown|csv|docx|pdf|xlsx|xlsm|pptx)$/i.test(file.name)) throw new Error(t('请选择受支持的代码、文本或 Office 资料。'));
-    const text = /\.(docx|pdf|xlsx|xlsm|pptx)$/i.test(file.name) ? (await officeUI.uploadAndExtract(file)).text : await readTextFile(file);
+    const {text,extractionNote,officeId}=await extractReference(file);
     if (text.length > 300_000) throw new Error(t`「${file.name}」超过单份 30 万字符限制。`);
-    pending.push({ id: crypto.randomUUID(), name: file.name.slice(0, 200), text, enabled: true });
+    pending.push({ id: crypto.randomUUID(), name: file.name.slice(0, 200), text, enabled: true,version:1,addedAt:new Date().toISOString(),extractionNote,officeId });
   }
   if (state.doc !== doc) return;
   const names = new Set(doc.sources.map(source => source.name));
@@ -565,19 +822,21 @@ async function addSources(files) {
   doc.sources.push(...pending); doc._dirty = true; await saveCurrent(); renderSources(); toast(t`已添加 ${pending.length} 份参考资料`);
 }
 
-async function replaceCodeSource(file, doc, source) {
-  if (source.name !== file.name) throw new Error(t('请选择同名代码文件的新版。'));
-  const text = await readTextFile(file);
+async function replaceReference(file, doc, source) {
+  if (source.name !== file.name) throw new Error(t('请选择同名资料的新版。'));
+  const {text,extractionNote,officeId}=await extractReference(file);
+  if(text===source.text) {toast(t('资料内容未变化。'));return;}
+  if (!confirm(t('将更新资料内容并重新核对依据。建议先备份旧版资料。'))) return;
   if (state.doc !== doc || !doc.sources.includes(source)) return;
   if (state.busy) throw new Error(t('请先停止生成任务，再更新代码。'));
   if (text.length > 300_000) throw new Error(t`「${file.name}」超过单份 30 万字符限制。`);
   if (doc.sources.reduce((sum, item) => sum + (item === source ? text.length : item.text.length), 0) > 500_000) throw new Error(t('资料总量不能超过 50 万字符。'));
-  source.text = text;
+  Object.assign(source,{text,extractionNote,officeId,version:(source.version||1)+1,addedAt:new Date().toISOString()});
   doc._dirty = true;
   await saveCurrent();
   if (state.doc === doc) {
     renderSources();
-    toast(t('代码已更新，可打开「依据」复核受影响的段落。'));
+    toast(t('资料已更新，请复核引用。'));
     await qualityUI?.openEvidence();
   }
 }
@@ -590,7 +849,7 @@ function clearFragment({ keepRewrite = false } = {}) {
   $('writing-prompt').placeholder = $('task-mode').value === 'rewrite'
     ? t('选中正文，右键选择「AI 修改选区」。')
     : t('输入写作要求');
-  $('selection-status').textContent = t('A4 文档 · 自由编辑');
+  $('selection-status').textContent = '';
 }
 function attachSelection(fragment, guard = false) {
   if (state.busy || !fragmentIsCurrent($('editor'), fragment, state.doc?.id)) return;
@@ -733,6 +992,8 @@ function setBusy(busy) {
   $('task-mode').disabled = busy; $('assistant-model').disabled = busy; 
   $('source-query').disabled = busy;
   $('writing-prompt').disabled = busy; document.body.classList.toggle('is-generating', busy);
+  $('add-document-tab').disabled = busy;
+  renderDocumentTabs();
 }
 function renderResult(result) {
   if (result.mode === 'rewrite' && result.selection?.rich) {
@@ -760,28 +1021,65 @@ function showAiReport(result) {
   }
   $('ai-report-content').innerHTML = renderResult(result);
 }
-function confirmGuardedRewrite(before, after, signal) {
-  if (signal.aborted) return Promise.resolve(false);
-  return new Promise(resolve => {
-    const dialog = $('modal');
-    let accepted = false;
-    const cancel = () => { accepted = false; dialog.close(); };
-    showModal('', uiHtml`<h2>确认润色结果</h2><p>已比对显式限定词和数字，请核对整句原意。</p>
-      <strong>原文</strong><blockquote class="claim-quote">${e(before)}</blockquote>
-      <strong>模型建议</strong><blockquote class="claim-quote">${e(after)}</blockquote>
-      <div class="modal-choice"><button class="secondary" id="guard-keep">保留原文</button><button class="primary" id="guard-apply">应用润色</button></div>`);
-    dialog.addEventListener('close', () => {
-      signal.removeEventListener('abort', cancel);
-      resolve(accepted && !signal.aborted);
-    }, { once: true });
-    signal.addEventListener('abort', cancel, { once: true });
-    $('guard-keep').onclick = cancel;
-    $('guard-apply').onclick = () => { accepted = true; dialog.close(); };
+
+function restoreReviewList() {
+  const report = state.doc?.review;
+  if (!report) return;
+  const result = {mode:'review', documentId:state.doc.id, report};
+  state.result = result;
+  $('assistant-welcome').hidden = true; $('generation-result').hidden = false;
+  $('sent-fragment').hidden = true; $('result-error').hidden = true;
+  $('result-files').hidden = true; $('result-usage').textContent = '';
+  openReviewList(result, report, true);
+}
+function openReviewList(result, report, restored = false) {
+  $('review-compose-toggle').setAttribute('aria-expanded','false');
+  $('review-compose-toggle').textContent = t('展开写作输入框');
+  const editor = $('editor'), doc = state.doc;
+  const active = () => state.result === result && state.doc === doc && !state.busy && !changingDocument;
+  $('result-status').textContent = $('ai-edit-status').textContent = t('全文修改清单');
+  result.copyText = [report.summary, ...report.changes.map(item => item.before + ' → ' + item.after + '\n' + item.reason)].join('\n\n');
+  $('resume-review').hidden = false;
+  const snapshot = showReviewList($('result-content'), editor, report, {
+    active, restored, archive:restored ? (doc.reviewArchive||[]) : [doc.review,...(doc.reviewArchive||[])].filter(Boolean).slice(0,3), showModal, error:message => toast(message,true),
+    locate(range) {
+      if (narrowWorkspace.matches) $('assistant-close').click();
+      closeAiReport();
+      const paper = $('paper-scroll');
+      paper.scrollTop += range.getBoundingClientRect().top - paper.getBoundingClientRect().top - paper.clientHeight / 3;
+      editor.focus({preventScroll:true});
+      const selection = window.getSelection();
+      selection.removeAllRanges(); selection.addRange(range.cloneRange());
+    },
+    async commit(apply, change) {
+      setBusy(true);
+      try {
+        await flushSave();
+        if (state.doc !== doc || state.result !== result) throw Error(t('请重新打开当前文档。'));
+        const editId = apply ? crypto.randomUUID() : '';
+        doc.review = change(editId);
+        doc._dirty = true;
+        if (apply) {
+          doc.html = sanitizeHtml(editor.innerHTML);
+          doc._pendingAiEdit = {id:editId,status:'complete',mode:'review'};
+          updateStats(); qualityUI?.markStale();
+        }
+        rememberDraft(doc);
+        await saveCurrent(null,doc._pendingAiEdit);
+      } finally { setBusy(false); }
+    }
   });
+  if (!restored) {
+    doc.review = snapshot();
+    doc._newReview = true;
+    doc._dirty = true;
+    rememberDraft(doc);
+    return saveCurrent();
+  }
 }
 
 async function generate() {
-  if (state.busy) return;
+  if (state.busy || changingDocument) return;
   if (!state.doc) { toast(t('请先新建或导入文档。')); return; }
   if (!activeProvider()) { setView('settings'); fillProvider(); toast(t('先配置模型，再开始编写')); return; }
   const prompt = $('writing-prompt').value.trim(), mode = $('task-mode').value, selection = state.selection;
@@ -795,11 +1093,14 @@ async function generate() {
   const guarded = mode === 'rewrite' && selection?.guard;
   const live = result.direct ? createLiveEdit($('editor'), {mode,selection,documentId:doc.id}) : null;
   state.result = result; generationController = new AbortController();
+  $('result-content').onclick = null;
   $('assistant-welcome').hidden = true; $('generation-result').hidden = false;
   $('fragment-card').hidden = true; $('sent-fragment').hidden = true;
   $('result-content').innerHTML = uiHtml('<span class="thinking"><span class="spinner"></span><span class="thinking-label">正在连接模型…</span></span>');
   $('result-files').hidden=true; $('result-files').innerHTML=''; $('result-error').hidden=true; $('result-usage').textContent='';
   $('ai-edit-status').hidden=false; $('ai-edit-status').textContent = result.direct ? t('AI 正在准备修改 · 正文暂时只读，可随时停止') : t('正在准备结果 · 完整内容将在中间显示');
+  if (mode === 'rewrite') $('ai-edit-status').textContent = t('正在生成修改建议…');
+  if (mode === 'review') $('ai-edit-status').textContent = t('正在审阅全文…');
   $('result-status').textContent=t('正在准备');
   let renderAt=0, checkpointAt=0, firstResponseMs=null, usageText='', waitingPhase=t('正在连接模型…');
   const started=performance.now();
@@ -807,19 +1108,26 @@ async function generate() {
   const waitingTimer=setInterval(updateWaiting,1000);
   async function checkpoint(status) {
     if (!result.hasPreview || result.saveFailed || state.doc?.id!==doc.id) return;
-    doc._pendingAiEdit={id:result.editId,status};
+    doc._pendingAiEdit={id:result.editId,status,mode:result.mode};
     try { await saveCurrent(null,doc._pendingAiEdit); checkpointAt=Date.now(); }
     catch(error) { result.saveFailed=true; generationController?.abort(); throw error; }
   }
   async function publish(final=false) {
     if (!result.text.trim() || result.fileTask || state.doc?.id!==doc.id) return;
+    if (mode === 'review') {
+      if (final) {
+        result.report = parseReview(result.text);
+        if (!result.report) showAiReport(result);
+      }
+      return;
+    }
     if (!result.direct) { showAiReport(result); return; }
-    if (guarded) {
+    if (mode === 'rewrite') {
       if (!final) return;
-      result.warnings = changedMeaning(selection.range.toString(), result.text);
+      result.warnings = guarded ? changedMeaning(selection.range.toString(), result.text) : [];
       if (result.warnings.length) { result.reviewRequired = true; return; }
-      $('result-status').textContent = t('等待核对润色结果');
-      if (!await confirmGuardedRewrite(selection.range.toString(), result.text, generationController.signal)) {
+      $('result-status').textContent = t('查看修改');
+      if (!await reviewRewrite(selection, result.text, generationController.signal)) {
         result.keptOriginal = true;
         return;
       }
@@ -835,7 +1143,7 @@ async function generate() {
   }
   try {
     await flushSave();
-    const response=await api('/api/generate',{method:'POST',signal:generationController.signal,raw:true,body:{providerId:state.activeProviderId,documentId:doc.id,revision:doc.revision,prompt,mode,outputLanguage:$('output-language').value,sourceQuery:['write','rewrite'].includes(mode)?$('source-query').value.trim():undefined,selection:mode==='rewrite'?selection.text:'',fragment:mode==='rewrite'?{preserveMeaning:guarded===true,rich:selection.rich,images:selection.images,anchorText:selection.rich?selection.range.toString().slice(0,1000):undefined}:undefined}});
+    const response=await api('/api/generate',{method:'POST',signal:generationController.signal,raw:true,body:{providerId:state.activeProviderId,documentId:doc.id,revision:doc.revision,prompt,mode,reviewFormat:mode==='review'?'changes':undefined,outputLanguage:$('output-language').value,sourceQuery:['write','rewrite'].includes(mode)?$('source-query').value.trim():undefined,selection:mode==='rewrite'?selection.text:'',fragment:mode==='rewrite'?{preserveMeaning:guarded===true,rich:selection.rich,images:selection.images,anchorText:selection.rich?selection.range.toString().slice(0,1000):undefined}:undefined}});
     submission('done');
     for await (const event of responseEvents(response.body)) {
       if(event.kind==='activity') activity.update(event.data);
@@ -847,7 +1155,7 @@ async function generate() {
       if(event.kind==='delta') {
         if(firstResponseMs===null&&event.data.text?.trim())firstResponseMs=performance.now()-started;
         result.text+=event.data.text;
-        $('result-status').textContent=result.fileTask?t('正在整理文件结果…'):result.direct?t('正在修改正文…'):t('正在生成结果…');
+        $('result-status').textContent=result.fileTask?t('正在整理文件结果…'):mode === 'rewrite'?t('正在生成修改建议…'):result.direct?t('正在修改正文…'):t('正在生成结果…');
         if(Date.now()-renderAt>=120){await publish();renderAt=Date.now();}
       }
       if(event.kind==='usage') {
@@ -864,6 +1172,7 @@ async function generate() {
     }
     if(!result.complete)throw Error(t('连接提前结束，已保留接收到的进度。'));
     if(!result.fileTask&&!result.text.trim())throw Error(t('模型未返回可用内容，正文未改动。'));
+    if (mode === 'rewrite') clearInterval(waitingTimer);
     await publish(true);
   } catch(error) {
     result.complete=false;result.failure=error;
@@ -880,7 +1189,7 @@ async function generate() {
         saved?.('done');
       }
     } catch(error) {result.complete=false;result.failure=error;$('result-error').textContent=error.message;$('result-error').hidden=false;}
-    live?.finish();
+    const caret = live?.finish(mode === 'rewrite' && result.hasPreview);
     if(result.saveFailed&&doc._pendingAiEdit)doc._pendingAiEdit.status='interrupted';
     setBusy(false);generationController=null;refreshAiControls(false);
     const failedSave=result.saveFailed?t('保存失败 · 请保留页面，复制内容后处理冲突'):null;
@@ -902,15 +1211,25 @@ async function generate() {
       : result.failure?.name === 'AbortError' && !result.saveFailed ? 'stopped' : 'failed';
     activity.finish(outcome);
     clearFragment();
+    if (result.report && state.doc === doc) await openReviewList(result,result.report).catch(error => toast(error.message,true));
+    else if (mode === 'review' && !result.complete && result.text && state.doc === doc) showAiReport(result);
+    if (mode === 'rewrite' && state.doc === doc && (caret || result.keptOriginal)) {
+      const resume = caret || selection.range.cloneRange();
+      resume.collapse(false);
+      $('editor').focus({preventScroll:true});
+      const current = window.getSelection();
+      current.removeAllRanges();
+      current.addRange(resume);
+    }
   }
 }
 async function undoAiEdit() {
-  if(state.busy)return;
+  if(state.busy||changingDocument)return;
   await flushSave();
   const doc=state.doc,edit=doc?.aiEdit;
   if(!edit)return;
   async function restore(allowLaterEdits=false) {
-    if(state.busy||state.doc?.id!==doc.id)throw Error(t('当前任务或文档已变化，请重新操作。'));
+    if(state.busy||changingDocument||state.doc?.id!==doc.id)throw Error(t('当前任务或文档已变化，请重新操作。'));
     setBusy(true); $('stop-button').disabled=true;
     try {
       await flushSave();
@@ -926,18 +1245,29 @@ async function undoAiEdit() {
   } else await restore();
 }
 
-function showHistory() {
-  const history = state.doc?.history || [];
-  showModal('', uiHtml`<h2>历史版本</h2><p class="modal-description">每轮 AI 修改或恢复版本前，自动保留正文快照。每篇文档最多保留 20 个历史版本。</p><div class="history-list">${history.map(item => uiHtml`<div class="history-row"><span class="history-icon">${icon('clock')}</span><div><strong>${e(item.title)}</strong><small>${formatDate(item.at)} · ${e(item.label)}</small></div><button class="secondary compact" data-restore="${e(item.id)}">恢复</button></div>`).join('') || uiHtml('<p class="empty-state">还没有历史版本。首次 AI 修改后，原文会出现在这里。</p>')}</div>`);
-  $('modal-body').querySelectorAll('[data-restore]').forEach(button => { button.onclick = async () => {
-    if (state.busy) { toast(t('请先停止生成任务。')); return; }
-    const item = state.doc.history.find(entry => entry.id === button.dataset.restore); if (!item) return;
-    button.disabled = true;
-    try {
-      await flushSave(); state.doc.title = item.title; state.doc.html = sanitizeHtml(item.html); state.doc._dirty = true;
-      await saveCurrent('恢复版本前'); renderCurrent(); $('modal').close(); toast(t('已恢复版本，恢复前的正文也已保留'));
-    } catch (error) { button.disabled = false; toast(error.message, true); }
-  }; });
+// A modal operation commits against the exact saved revision used for its preview.
+// Do not touch the live editor or overwrite recovery drafts on a rejected request.
+async function commitCheck(doc,revision,changes) {
+  if (state.busy || changingDocument || state.doc!==doc || doc._dirty || doc.revision!==revision || savingDocuments.has(doc)) {
+    throw Error(t('当前任务或文档已变化，请重新操作。'));
+  }
+  setBusy(true);
+  $('stop-button').disabled=true;
+  try {
+    const {document:updated}=await putDocument(doc,recoveryOwner(),{
+      title:doc.title,html:doc.html,templateId:doc.templateId,sources:doc.sources,revision,...changes
+    });
+    if (state.doc!==doc) return;
+    Object.assign(doc,updated,{review:updated.review,clauseTests:updated.clauseTests || []});
+    if ('html' in changes) {
+      const top=$('paper-scroll').scrollTop;
+      renderCurrent();
+      $('paper-scroll').scrollTo({top,behavior:'instant'});
+    } else refreshAiControls(false);
+  } finally {
+    $('stop-button').disabled=false;
+    if (state.doc===doc) setBusy(false);
+  }
 }
 function download(blob, filename) {
   const url = URL.createObjectURL(blob), a = document.createElement('a'); a.href = url; a.download = filename; a.click(); setTimeout(() => URL.revokeObjectURL(url), 30000);
@@ -946,6 +1276,7 @@ const filename = title => title.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 
 function exportModal() {
   if (!state.doc) { toast(t('请先新建或导入文档。')); return; }
   showModal('', uiHtml`<h2>导出文档</h2><p class="modal-description">选择需要的格式。Word 导出保留标题层级、列表、表格、基础文字格式和图片。</p><div class="export-options"><button data-export="docx"><span class="file-type">W</span><span><strong>Word 文档</strong><small>.docx · 可继续编辑</small></span>${icon('download')}</button><button data-export="md"><span class="file-type md">M↓</span><span><strong>Markdown</strong><small>.md · 纯文本结构</small></span>${icon('download')}</button><button data-export="txt"><span class="file-type txt">T</span><span><strong>纯文本</strong><small>.txt · 简洁通用</small></span>${icon('download')}</button><button data-export="print"><span class="file-type pdf">P</span><span><strong>打印 / 保存为 PDF</strong><small>使用浏览器打印预览</small></span>${icon('arrow')}</button></div>`);
+  const delivery=mountExportTools({state,api,download,flushSave,filename,inspect:()=>qualityUI.openDelivery({refresh:true})});
   if ($('editor').querySelector('img')) {
     const note = document.createElement('p'); note.className = 'field-help';
     note.textContent = t('正文包含图片，可使用 Word 或 PDF 导出保留。');
@@ -960,11 +1291,13 @@ function exportModal() {
     const buttons = $('modal-body').querySelectorAll('[data-export]');
     buttons.forEach(option => { option.disabled = true; });
     try {
-      await flushSave(); const kind = button.dataset.export, name = filename(state.doc.title);
+      await flushSave();
+      if (!await delivery.ready()) return;
+      const kind = button.dataset.export, name = filename(state.doc.title);
       if (kind === 'docx') {
         const title = state.doc.title;
         const content = await docxContent($('editor'));
-        const response = await api('/api/export/docx', { method: 'POST', raw: true, body: { title, ...content } });
+        const response = await api('/api/export/docx', { method: 'POST', raw: true, body: { title, style:delivery.style(), ...content } });
         download(await response.blob(), `${name}.docx`);
       } else if (kind === 'md') download(new Blob([`# ${state.doc.title}\n\n${editorMarkdown($('editor'))}\n`], { type: 'text/markdown;charset=utf-8' }), `${name}.md`);
       else if (kind === 'txt') download(new Blob([`${state.doc.title}\n\n${$('editor').innerText}`], { type: 'text/plain;charset=utf-8' }), `${name}.txt`);
@@ -997,9 +1330,65 @@ function bindEvents() {
     state.doc.sources.push({id:crypto.randomUUID(),...source,enabled:true});state.doc._dirty=true;await saveCurrent();renderSources();
   }});
   document.querySelectorAll('[data-view]').forEach(button => { button.onclick = () => setView(button.dataset.view); });
+  $('back-to-editor').onclick = () => {
+    setView('documents');
+    if (state.view !== 'documents') return;
+    qualityUI.reset();
+    studioUI.reset();
+    closeAiReport();
+    $(state.doc ? 'editor' : 'start-writing').focus();
+  };
+  const startBlankDocument = async event => {
+    const button = event.currentTarget;
+    if (changingDocument || button.disabled) return;
+    button.disabled = true;
+    try { await createDocument(t('未命名文档')); }
+    catch (error) { toast(error.message, true); }
+    finally { button.disabled = false; }
+  };
+  $('start-writing').onclick = startBlankDocument;
+  $('add-document-tab').onclick = startBlankDocument;
+  $('document-tabs').onclick = event => {
+    const open = event.target.closest('[data-open-tab]');
+    const close = event.target.closest('[data-close-tab]');
+    if (open) selectDocument(open.dataset.openTab).catch(error => toast(error.message, true));
+    if (close) closeDocumentTab(close.dataset.closeTab).catch(error => toast(error.message, true));
+  };
   $('new-document').onclick = newDocumentModal;
   $('document-list').onclick = event => { const remove = event.target.closest('[data-delete-document]'), doc = event.target.closest('[data-document]'); if (remove) confirmDeleteDocument(remove.dataset.deleteDocument); else if (doc) selectDocument(doc.dataset.document).catch(error => toast(error.message, true)); };
-  $('outline-list').onclick = event => { const button = event.target.closest('[data-heading]'); if (button) $('editor').querySelectorAll('h1,h2,h3,h4')[Number(button.dataset.heading)]?.scrollIntoView({ behavior: 'smooth', block: 'start' }); };
+  $('outline-list').onkeydown=event=>{
+    if (event.key!=='ArrowLeft' && event.key!=='ArrowRight') return;
+    const toggle=event.target.querySelector('[data-fold]');
+    if(toggle && (event.key==='ArrowLeft')===event.target.matches('[aria-expanded=true]')) {
+      event.preventDefault(); const index=toggle.dataset.fold;toggle.click();$('outline-list').children[index]?.focus();
+    }
+  };
+  $('outline-list').onclick = event => {
+    if(event.target.dataset.fold!==undefined) {
+      const entry=outlineHeadings[Number(event.target.dataset.fold)];
+      if(entry) foldedHeadings[foldedHeadings.has(entry)?'delete':'add'](entry);
+      renderOutline();return;
+    }
+    const button = event.target.closest('[data-heading]');
+    if (!button || !state.doc || (state.busy && state.view !== 'documents')) return;
+    if (state.view !== 'documents') setView('documents');
+    if (!$('quality-view').hidden) qualityUI?.reset();
+    if (!$('studio-view').hidden) studioUI?.reset();
+    if (!$('ai-report-view').hidden) closeAiReport();
+    if (narrowWorkspace.matches) setAssistantOpen(false);
+    closeSidebarDrawer();
+    const heading = outlineHeadings[Number(button.dataset.heading)];
+    if (!heading) return;
+    const paper = $('paper-scroll');
+    const offset = heading.getBoundingClientRect().top - paper.getBoundingClientRect().top - 20;
+    const target = paper.scrollTop + offset;
+    endHeading = target >= paper.scrollHeight - paper.clientHeight - 1 ? heading : null;
+    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    paper.scrollTo({top:target, behavior:reduce || endHeading || Math.abs(offset) > paper.clientHeight * 2 ? 'instant' : 'smooth'});
+    $('outline-list').querySelector('[aria-current]')?.removeAttribute('aria-current');
+    button.setAttribute('aria-current','location');
+    if (!reduce) heading.animate([{backgroundColor:'var(--selected)'},{backgroundColor:'transparent'}], 950);
+  };
   $('document-title').addEventListener('input', dirty); $('editor').addEventListener('input', dirty);
   $('editor').addEventListener('paste', event => {
     event.preventDefault();
@@ -1017,6 +1406,15 @@ function bindEvents() {
     const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
   });
   bindEditorContextMenu($('editor'));
+  bindSelectionTools($('editor'), () => state.doc?.id, (fragment, prompt) => {
+    if (state.busy || !fragmentIsCurrent($('editor'), fragment, state.doc?.id)) {
+      toast(t('原选区已变化，请重新框选。'), true);
+      return;
+    }
+    attachSelection(fragment);
+    $('writing-prompt').value = prompt;
+    $('generate-button').click();
+  },fragment=>checksUI.trial(fragment));
   $('remove-fragment').onclick = () => clearFragment();
   $('task-mode').onchange = () => clearFragment({ keepRewrite: true });
   $('source-query').oninput = updateWritingNote;
@@ -1026,6 +1424,10 @@ function bindEvents() {
   document.querySelectorAll('[data-command]').forEach(button => { button.onmousedown = event => event.preventDefault(); button.onclick = () => { $('editor').focus(); document.execCommand(button.dataset.command); dirty(); }; });
   $('format-block').onchange = () => { $('editor').focus(); document.execCommand('formatBlock', false, $('format-block').value); dirty(); };
   $('insert-table').onmousedown = event => event.preventDefault();
+  $('format-more').onmousedown = event => event.preventDefault();
+  $('format-options').addEventListener('click', event => {
+    if (event.target.closest('button')) $('format-options').hidePopover();
+  }, true);
   $('insert-table').onclick = () => { $('editor').focus(); document.execCommand('insertHTML', false, uiHtml('<table><thead><tr><th>项目</th><th>说明</th><th>备注</th></tr></thead><tbody><tr><td>待补充</td><td>待补充</td><td>待补充</td></tr><tr><td>待补充</td><td>待补充</td><td>待补充</td></tr></tbody></table><p><br></p>')); dirty(); };
   const setAssistantOpen = open => {
     $('assistant-panel').classList.toggle('collapsed', !open);
@@ -1041,7 +1443,7 @@ function bindEvents() {
       if (!$('studio-view').hidden) $('studio-close').click();
     }
     setAssistantOpen(open);
-    if (open) $('assistant-close').focus();
+    if (open) document.querySelector('#assistant-panel [aria-selected="true"]').focus({preventScroll:true});
   };
   $('assistant-close').onclick = () => { setAssistantOpen(false); $('focus-toggle').focus(); };
   const menu = $('document-menu');
@@ -1062,7 +1464,14 @@ function bindEvents() {
     if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); $('editor').focus(); }
   });
   bindSidebar();
-  $('history-button').onclick = showHistory; $('export-button').onclick = exportModal;
+  initEditorTools({state,flushSave,showModal,toast,commit:commitCheck,closeAiReport});
+  checksUI=initDocumentChecks({state,flushSave,showModal,toast,formatDate,commit:commitCheck,reveal(){
+    if (!$('quality-view').hidden) qualityUI?.reset();
+    if (!$('studio-view').hidden) studioUI?.reset();
+    closeAiReport();
+    if (narrowWorkspace.matches) setAssistantOpen(false);
+  }});
+  $('export-button').onclick = exportModal;
   $('manual-print').onclick = () => {
     // 折叠的问答在纸面上只剩问句，打印前统一展开，打印后再折回原样。
     const collapsed = [...document.querySelectorAll('#manual-view details')].filter(item => !item.open);
@@ -1091,6 +1500,20 @@ function bindEvents() {
   $('toggle-key').onclick = () => { $('provider-key').type = $('provider-key').type === 'password' ? 'text' : 'password'; };
   $('assistant-model').onchange = async () => { const previous = state.activeProviderId; state.activeProviderId = $('assistant-model').value; try { await api('/api/active-provider', { method: 'PUT', body: { id: state.activeProviderId } }); renderModelPicker(); } catch (error) { state.activeProviderId = previous; renderModelPicker(); toast(error.message, true); } };
   $('writing-tab').onclick = () => switchAssistant('writing'); $('sources-tab').onclick = () => switchAssistant('sources');
+  document.querySelector('#assistant-panel [role="tablist"]').onkeydown = event => {
+    if (!['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
+    event.preventDefault();
+    const toSources = event.key === 'End' || (event.key !== 'Home' && event.target === $('writing-tab'));
+    const target = $(toSources ? 'sources-tab' : 'writing-tab');
+    if (!target.disabled) { target.click(); target.focus(); }
+  };
+  $('review-compose-toggle').onclick = event => {
+    const button = event.currentTarget;
+    const open = button.getAttribute('aria-expanded') !== 'true';
+    button.setAttribute('aria-expanded',String(open));
+    button.textContent = t(open ? '收起写作输入框' : '展开写作输入框');
+    if (open) $('writing-prompt').focus({preventScroll:true});
+  };
   $('source-file').accept += `,${codeExtensions}`;
   $('add-source').onclick = () => $('source-file').click(); $('source-file').onchange = async event => { try { await addSources([...event.target.files]); } catch (error) { toast(error.message, true); } finally { event.target.value = ''; } };
   $('sources-list').onclick = event => {
@@ -1100,11 +1523,11 @@ function bindEvents() {
       const source = doc?.sources.find(item => item.id === replace.dataset.replaceCode);
       if (!source) return;
       const picker = $('code-source-file');
-      picker.accept = codeExtensions;
+      picker.accept = isCodeSource(source.name)?codeExtensions:$('source-file').accept;
       picker.onchange = async () => {
         const file = picker.files[0];
         picker.value = '';
-        if (file) await replaceCodeSource(file, doc, source).catch(error => toast(error.message, true));
+        if (file) await replaceReference(file, doc, source).catch(error => toast(error.message, true));
       };
       picker.click();
       return;
@@ -1125,12 +1548,20 @@ function bindEvents() {
   $('writing-prompt').onkeydown = event => { if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); $('generate-button').click(); } };
   $('undo-ai-edit').onclick = () => undoAiEdit().catch(error => toast(error.message, true));
   $('close-ai-report').onclick = closeAiReport;
-  $('copy-result').onclick = async () => { try { await navigator.clipboard.writeText(state.result?.text || ''); toast(t('已复制生成内容')); } catch { toast(t('复制失败，请在中间选择内容后手动复制。'), true); } };
+  $('resume-review').onclick = () => {
+    if (state.busy || changingDocument || !state.doc?.review) return;
+    qualityUI?.reset(); studioUI?.reset(); annotationUI?.close(); closeAiReport();
+    clearFragment();
+    setAssistantOpen(true); switchAssistant('writing'); restoreReviewList();
+    $('result-content').scrollIntoView({block:'nearest'});
+  };
+  $('copy-result').onclick = async () => { try { await navigator.clipboard.writeText(state.result?.copyText ?? state.result?.text ?? ''); toast(t('已复制生成内容')); } catch { toast(t('复制失败，请在中间选择内容后手动复制。'), true); } };
   $('import-document').onclick = () => $('document-file').click();
   $('document-file').onchange = async event => { try { const file = event.target.files[0]; if (file) { if (/\.(docx|pdf|xlsx|xlsm|pptx)$/i.test(file.name)) { toast(t('正在提取 Office 文件内容…'));const data=await officeUI.uploadAndExtract(file);await createDocument(data.title,null,data.html);if(data.warnings.length)toast(data.warnings.join(' ')); } else { if (!/\.(txt|md|markdown)$/i.test(file.name)) throw new Error(t('请选择文本、Word、Excel、PPT 或 PDF 文件。')); const text = await readTextFile(file); await createDocument(file.name.replace(/\.[^.]+$/, ''), null, /\.(md|markdown)$/i.test(file.name) ? markdownToHtml(text) : `<p>${e(text).replaceAll('\n', '<br>')}</p>`); } } } catch (error) { toast(error.message, true); } finally { event.target.value = ''; } };
   document.addEventListener('keydown', event => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); if (state.busy) { toast(t('AI 修改正在自动保存。')); return; } saveCurrent().then(() => toast(t('已保存'))).catch(error => toast(error.message, true)); } });
 }
 function refreshDocuments(documents, restoredDraft) {
+  rememberEditorPosition();
   const current = state.doc;
   const local = new Map(state.documents.map(doc => [doc.id, doc]));
   const restored = restoredDraft && local.get(restoredDraft.id);
@@ -1149,13 +1580,18 @@ function refreshDocuments(documents, restoredDraft) {
     return doc && (pending(doc) || doc.revision > saved.revision) ? doc : saved;
   });
   state.documents.push(...[...local.values()].filter(pending));
-  state.doc = state.documents.find(doc => doc.id === current?.id) || state.documents[0] || null;
-  if (state.doc && state.doc === current) {
+  const available = new Map(state.documents.map(doc => [doc.id, doc]));
+  documentTabs = documentTabs.filter(id => available.has(id));
+  for (const id of editorPositions.keys()) if (!available.has(id)) editorPositions.delete(id);
+  state.doc = available.get(current?.id) || available.get(documentTabs[0]) || null;
+  persistDocumentTabs();
+  if (state.doc === current) {
     renderDocuments();
     return;
   }
   renderCurrent();
   saveNotice();
+  restoreEditorPosition(false);
 }
 async function openWorkspace(data) {
   const { notice, ...workspace } = data;
@@ -1165,8 +1601,9 @@ async function openWorkspace(data) {
     adminUI = initAdmin({ api, toast, getUser: () => state.user });
     bindEvents();
     qualityUI = initQuality({ api, state, toast, showModal, flushSave, renderTemplates });
-    studioUI = initStudio({ api, state, toast, showModal, flushSave, applyDocument, selectDocument, renderDocuments, getOwner: recoveryOwner,
+    studioUI = initStudio({ api, state, toast, showModal, flushSave, applyDocument, selectDocument, renderDocuments, renderDocumentTabs, getOwner: recoveryOwner,
       uploadFile: file => officeUI.uploadFile(file), openPassage: openProjectPassage, updateDocuments: applyProjectDocuments });
+    initProjectHome({state,api,showModal,toast,flushSave,openPassage:openProjectPassage,studio:studioUI,commit:commitCheck,applyDocument});
     annotationUI = initAnnotations({
       api, state, toast, showModal, flushSave, narrow: () => narrowWorkspace.matches,
       revealEditor: () => {
@@ -1194,12 +1631,11 @@ async function openWorkspace(data) {
     document.querySelector('.sidebar-bottom').append($('account-menu'));
   }
   $('provider-vendor').innerHTML = uiHtml('<option value="custom">自定义 · OpenAI / 兼容接口</option>') + state.providerPresets.map(preset => `<option value="${e(preset.id)}">${e(preset.name)}</option>`).join('');
-  let current;
-  try { current = localStorage.getItem(`lingjian.currentDocument.${recoveryOwner()}`); } catch {}
-  state.doc = state.documents.find(doc => doc.id === current) || state.documents[0];
+  restoreDocumentTabs();
   setView('documents'); saveNotice();
   if (notice) toast(notice, true);
   renderCurrent(); renderModelPicker(); fillProvider(activeProvider());
+  restoreEditorPosition(false);
 }
 async function boot() {
   try {
@@ -1216,6 +1652,9 @@ function lockWorkspace(expired = false) {
   protectUnsaved();
   clearTimeout(saveTimer); generationController?.abort(); modelListController?.abort();
   state.token = ''; state.documents = []; state.providers = []; state.doc = null; state.busy = false; state.result = null; state.selection = null;
+  documentTabs = [];
+  editorPositions.clear();
+  $('add-document-tab').disabled = false;
   writingTimeline?.show(null);
   $('workspace-shell').hidden = true; $('account-menu').hidden = true; $('modal').close(); $('provider-form').reset(); $('editor').innerHTML = '';
   $('auth-panel').hidden = false; $('auth-password').value = '';

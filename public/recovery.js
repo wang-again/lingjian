@@ -1,8 +1,14 @@
 // Only document content is retained. Credentials and model settings never enter drafts.
+import {portableDocument} from './backup-format.js';
+
 export function sameDraftContent(a, b) {
   return a.title === b.title && a.html === b.html
     && (a.templateId || null) === (b.templateId || null)
-    && JSON.stringify(a.sources || []) === JSON.stringify(b.sources || []);
+    && JSON.stringify(a.sources || []) === JSON.stringify(b.sources || [])
+    && JSON.stringify(a.clauseTests || []) === JSON.stringify(b.clauseTests || [])
+    && ['review', 'brief', 'annotations', 'codeEvidence', 'reviewArchive'].every(key =>
+      JSON.stringify(a[key] ?? (['brief','review'].includes(key) ? null : [])) ===
+      JSON.stringify(b[key] ?? (['brief','review'].includes(key) ? null : [])));
 }
 
 export function createRecoveryStore({
@@ -14,7 +20,7 @@ export function createRecoveryStore({
   const key = (owner, doc) => `${prefix(owner)}${tabId}.${doc.id}`;
   const memory = new Map();
   const stores = [storage, session];
-  const content = doc => ({ id: doc.id, title: doc.title, html: doc.html, templateId: doc.templateId || null, sources: doc.sources || [], history: doc.history || [], createdAt: doc.createdAt || new Date().toISOString(), updatedAt: doc.updatedAt || new Date().toISOString() });
+  const content = doc => portableDocument({ ...doc, createdAt: doc.createdAt || new Date().toISOString(), updatedAt: doc.updatedAt || new Date().toISOString() });
   function read(getStore, k) {
     try { return getStore().getItem(k); } catch { return null; }
   }

@@ -1,6 +1,6 @@
 {
   "name": "lingjian-document-studio",
-  "version": "0.3.0",
+  "version": "0.7.0",
   "type": "module",
   "main": "desktop/main.mjs",
   "description": "灵笺：支持自配 API 的本地 AI 文档工作台",
@@ -22,6 +22,7 @@
     "doctor": "node tools/doctor.mjs",
     "test:office": "node --test tests/office.test.mjs tests/document-editing.test.mjs tests/package-editing.test.mjs tests/paragraph-editing.test.mjs tests/table-editing.test.mjs tests/document-review.test.mjs tests/ocr.test.mjs",
     "test": "node --test tests/*.test.mjs",
+    "test:ui": "electron tests/fixtures/workspace-ui.cjs",
     "check": "node tools/check-syntax.mjs"
   },
   "devDependencies": {

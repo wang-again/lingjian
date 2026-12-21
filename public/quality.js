@@ -220,7 +220,7 @@ function renderEvidence() {
   const claims = ledger.claims.map((claim, index) => ({ claim, index })).filter(item => claimMatches(item.claim, filter));
   const rows = claims.map(({ claim, index }) => {
     const status = CLAIM_STATUS[claim.status] || CLAIM_STATUS.unverified;
-    const source = claim.source ? uiHtml`<div class="claim-source"><span>${e(claim.source.name)} · ${e(claim.source.location)}</span><span>${claim.source.coverage}% 重合</span></div><blockquote class="claim-quote">${e(claim.source.quote)}</blockquote>` : '';
+    const source = claim.source ? uiHtml`<div class="claim-source"><span>${e(claim.source.name)} · ${e(claim.source.location)}</span><span>${claim.source.coverage}% 重合</span></div><blockquote class="claim-quote">${e(claim.source.quote)}</blockquote><button class="text-button" data-view-source="${e(claim.source.name)}">查看原文</button>` : '';
     return uiHtml`<article class="claim-row" data-status="${e(claim.status)}"><div class="claim-head"><span class="status-pill" data-tone="${status.tone}">${e(status.label)}</span><span class="claim-id">${e(claim.id)}</span></div><p class="claim-text">${e(claim.text)}</p><p class="claim-note">${e(claim.note)}</p>${source}<button class="text-button claim-locate" data-locate-claim="${index}">${icon('search')}定位正文</button></article>`;
   }).join('');
   $('quality-content').innerHTML = uiHtml`${isStale(ledger) ? staleBanner() : ''}
